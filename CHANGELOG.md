@@ -3,6 +3,10 @@
 All notable changes to **Crypsy Note** are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.7.2] - 2026-12-14
+### Changed
+- **IzzyOnDroid / F-Droid Release Readiness (`android/app/build.gradle`, `fastlane/`)**: Disabled Google Play encrypted dependency metadata (`dependenciesInfo { includeInApk = false; includeInBundle = false }`) so signed release APKs omit the dependency info signing block, added Fastlane phone screenshots (`fastlane/metadata/android/en-US/images/phoneScreenshots/`), and fixed Markdown bullet-list spacing in `full_description.txt`.
+
 ## [1.7.1] - 2026-11-24
 ### Security
 - **Non-Extractable Session Keys & Stronger Passphrase Policy (`src/vault/crypto.ts`, `src/vault/session.ts`, `src/preferences.ts`, `src/vault/modal.ts`, `index.html`)**: Replaced plaintext passphrase retention in session state with non-extractable WebCrypto `CryptoKey` handles (`VaultSessionKey`), required verifying the current passphrase before re-keying, raised the minimum new-vault passphrase length to 12 characters, and rejected repeating, common, or sequential passphrases.

@@ -7,11 +7,17 @@ def crypsyPackageJson = new JsonSlurper().parse(file('../../package.json'))
 android {
     namespace = "app.crypsy.note"
     compileSdk = rootProject.ext.compileSdkVersion
+    dependenciesInfo {
+        // Disables dependency metadata when building APKs (for IzzyOnDroid/F-Droid)
+        includeInApk = false
+        // Disables dependency metadata when building Android App Bundles (for Google Play)
+        includeInBundle = false
+    }
     defaultConfig {
         applicationId "app.crypsy.note"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 9
+        versionCode 10
         versionName crypsyPackageJson.version
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
