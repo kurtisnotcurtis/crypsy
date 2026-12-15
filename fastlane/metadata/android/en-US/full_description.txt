@@ -1,6 +1,7 @@
 Crypsy is a lightweight, privacy-focused encrypted notes and free-form spatial boards application powered by client-side AES-256-GCM encryption.
 
 Features:
+
 - Enforced on-device encryption: All notes, spatial boards, freehand ink strokes, embedded WebP images, and tags are encrypted using WebCrypto (PBKDF2-SHA256, 600,000 iterations + AES-256-GCM) before touching storage.
 - Spatial Boards: Free-form infinite canvas with text boxes, pressure/velocity-modulated pen & highlighter drawing, swept stroke eraser, lasso selection, Dots/Grid/Ruled/Blank paper styles, resize/rotate handles, undo/redo, and scaled preview thumbnails.
 - Rich Quick Notes: Multi-column Card Grid or List view, interactive Markdown task checkboxes, smart list continuation, encrypted image attachments, tags, pins, Dark/Light themes, and instant client-side search.

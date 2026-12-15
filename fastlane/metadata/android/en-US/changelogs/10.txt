@@ -1,0 +1,3 @@
+- Disabled Google dependency metadata block in release APKs and bundles (IzzyOnDroid / F-Droid compliance)
+- Added Fastlane phone screenshots showcasing dark/light notes, spatial boards, and vault lock screen
+- Improved Markdown formatting in store description
