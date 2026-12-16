@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
+import { getRotatedRectAabb } from '../src/board/geometry';
 import {
   renderBlockedExternalImageHtml,
   renderBoardItemHtml,
@@ -15,7 +16,6 @@ import { compareSemver } from '../src/ui/updates';
 import {
   createId,
   escapeHtml,
-  getRotatedRectAabb,
   highlightText,
   isExternalHttpUrl,
   isSafeDataImageUrl,
@@ -58,6 +58,26 @@ describe('utils, media & context-menu', () => {
     assert.equal(html.includes('onclick='), false);
     assert.equal(html.includes('onmouseover='), false);
     assert.equal(html.includes('<script>'), false);
+
+    // Link items reject malformed http://[bad and tab-obfuscated URLs in href while isExternalHttpUrl stays conservative
+    for (const badUrl of ['http://[bad', 'ht\ttps://evil.example/path']) {
+      assert.equal(isExternalHttpUrl(badUrl), true);
+      const linkHtml = renderBoardItemHtml(
+        {
+          id: 'bad-link',
+          type: 'link',
+          x: 0,
+          y: 0,
+          width: 200,
+          rotation: 0,
+          zIndex: 1,
+          url: badUrl,
+          label: 'Link',
+        },
+        ''
+      );
+      assert.ok(linkHtml.includes('href="#"'));
+    }
   });
 
   it('computes rotated AABB accurately', () => {

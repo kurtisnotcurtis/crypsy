@@ -3,7 +3,7 @@
  */
 
 import type { NoteImage } from './types';
-import { createId } from './utils';
+import { createId, escapeHtml } from './utils';
 
 const MAX_IMAGE_DIMENSION = 1440;
 const WEBP_QUALITY = 0.82;
@@ -203,4 +203,21 @@ export function extractClipboardImages(cd: DataTransfer): File[] {
     }
   }
   return files;
+}
+
+export function renderBlockedExternalImageHtml(
+  src: string,
+  options: { containerClass?: string; buttonLabel?: string; hideButton?: boolean } = {}
+): string {
+  let host = 'external host';
+  try {
+    host = new URL(src).hostname || host;
+  } catch {
+    // ignore invalid URL
+  }
+  const cls = escapeHtml(options.containerClass ?? 'blocked-external-image');
+  const btn = options.hideButton
+    ? ''
+    : `<button type="button" class="btn-link blocked-external-load-btn" data-allow-external-url="${escapeHtml(src)}">${escapeHtml(options.buttonLabel ?? 'Load external image')}</button>`;
+  return `<div class="${cls}"><span>External image blocked (${escapeHtml(host)})</span>${btn}</div>`;
 }

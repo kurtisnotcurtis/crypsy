@@ -4,6 +4,7 @@
  * smooth variable-width SVG/Canvas2D stroke generation, eraser hit-testing, and lasso geometry.
  */
 
+import { clamp } from './geometry';
 import type { BoardStrokeItem } from '../types';
 
 export interface InkSwatch {
@@ -26,10 +27,6 @@ export const INK_SWATCHES: readonly InkSwatch[] = [
 ];
 
 export type StrokePoint = [number, number, number];
-
-function clamp(val: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, val));
-}
 
 function round1(val: number): number {
   return Math.round(val * 10) / 10;

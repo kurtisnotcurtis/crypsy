@@ -28,7 +28,14 @@ import {
   type NoteImage,
   type VaultPayload,
 } from '../types';
-import { createId, isSafeDataImageUrl, normalizeTag } from '../utils';
+import {
+  createId,
+  isSafeDataImageUrl,
+  normalizeSafeHttpUrl,
+  normalizeTag,
+} from '../utils';
+
+export { normalizeSafeHttpUrl };
 
 export const PAYLOAD_LIMITS = {
   maxNotes: 10_000,
@@ -53,9 +60,22 @@ const TEXT_ALIGN_SET: ReadonlySet<string> = new Set(BOARD_TEXT_ALIGNS);
 const INK_TOOL_SET: ReadonlySet<string> = new Set(BOARD_INK_TOOLS);
 const GRID_STYLE_SET: ReadonlySet<string> = new Set(BOARD_GRID_STYLES);
 
+function parseFiniteNumber(val: unknown): number | undefined {
+  if (typeof val === 'number') {
+    return Number.isFinite(val) ? val : undefined;
+  }
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!trimmed) return undefined;
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : undefined;
+  }
+  return undefined;
+}
+
 function asFiniteNumber(val: unknown, fallback: number, min?: number, max?: number): number {
-  const n = typeof val === 'number' ? val : Number(val);
-  if (!Number.isFinite(n)) return fallback;
+  const n = parseFiniteNumber(val);
+  if (n === undefined) return fallback;
   let out = n;
   if (min !== undefined && out < min) out = min;
   if (max !== undefined && out > max) out = max;
@@ -63,9 +83,8 @@ function asFiniteNumber(val: unknown, fallback: number, min?: number, max?: numb
 }
 
 function asOptionalFiniteNumber(val: unknown, min?: number, max?: number): number | undefined {
-  if (val === undefined || val === null || val === '') return undefined;
-  const n = typeof val === 'number' ? val : Number(val);
-  if (!Number.isFinite(n)) return undefined;
+  const n = parseFiniteNumber(val);
+  if (n === undefined) return undefined;
   let out = n;
   if (min !== undefined && out < min) out = min;
   if (max !== undefined && out > max) out = max;
@@ -105,33 +124,6 @@ export function sanitizeBoardGridStyle(val: unknown): BoardGridStyle | undefined
   return typeof val === 'string' && GRID_STYLE_SET.has(val)
     ? (val as BoardGridStyle)
     : undefined;
-}
-
-/**
- * Validates and canonicalizes an HTTP(S) URL.
- * Rejects control characters and non-HTTP(S) schemes, and returns `parsed.href`
- * so malformed tricks like `https:\\host\x.png` or scheme tabs cannot bypass
- * downstream Strict Media Privacy gates.
- */
-export function normalizeSafeHttpUrl(raw: unknown): string | null {
-  if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.length > PAYLOAD_LIMITS.maxUrlLength) return null;
-  // Reject ASCII control chars (tabs, newlines, NUL, etc.) anywhere in raw URL
-  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return null;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return null;
-    }
-    return parsed.href;
-  } catch {
-    return null;
-  }
-}
-
-export function isSafeHttpUrl(raw: unknown): raw is string {
-  return normalizeSafeHttpUrl(raw) !== null;
 }
 
 export function isSafeImageSrc(raw: unknown): raw is string {

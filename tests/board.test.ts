@@ -6,6 +6,7 @@ import { BoardHistory } from '../src/board/history';
 import {
   alignBoardItemsInPlace,
   bringItemsToFrontInPlace,
+  reconcileDeletedItemIds,
   sendItemsToBackInPlace,
   summarizeBoardItemsForClipboard,
 } from '../src/board/ops';
@@ -243,5 +244,32 @@ describe('board transforms, history & ops', () => {
     assert.equal(a.zIndex, 1);
     assert.equal(b.zIndex, 2);
     assert.equal(stroke.zIndex, 3);
+  });
+
+  it('reconciles board deletedItemIds tombstones across undo and redo', () => {
+    const itemA = {
+      id: 'item-a',
+      type: 'text' as const,
+      x: 0,
+      y: 0,
+      width: 100,
+      rotation: 0,
+      zIndex: 1,
+      content: 'A',
+      align: 'left' as const,
+      fontSize: 15,
+    };
+    const itemB = { ...itemA, id: 'item-b', content: 'B', zIndex: 2 };
+    const board: { deletedItemIds?: Record<string, number> } = {
+      deletedItemIds: { 'item-b': 1000 },
+    };
+
+    // Undo deletion of item-b: tombstone should be cleared and deletedItemIds removed when empty
+    reconcileDeletedItemIds(board, [itemA], [itemA, itemB], 2000);
+    assert.equal(board.deletedItemIds, undefined);
+
+    // Redo deletion of item-b: tombstone should be re-recorded
+    reconcileDeletedItemIds(board, [itemA, itemB], [itemA], 3000);
+    assert.deepEqual(board.deletedItemIds, { 'item-b': 3000 });
   });
 });

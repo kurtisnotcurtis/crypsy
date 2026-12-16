@@ -2,9 +2,23 @@
  * Crypsy — Pure Board Item Alignment, Z-Order & Clipboard Copy/Paste Helpers
  */
 
-import type { BoardAlignAxis } from './selection-bar';
-import type { BoardItem } from '../types';
+import type { Board, BoardAlignAxis, BoardItem, BoardTextAlign, NoteColor } from '../types';
 import { createId } from '../utils';
+
+export interface BoardItemCommands {
+  toggleBold: () => void;
+  toggleItalic: () => void;
+  setTextAlign: (align: BoardTextAlign) => void;
+  adjustStrokeWidth: (delta: number) => void;
+  setColor: (color: NoteColor) => void;
+  rotateBy: (deltaDeg: number) => void;
+  resetRotation: () => void;
+  align: (axis: BoardAlignAxis) => void;
+  bringToFront: () => void;
+  sendToBack: () => void;
+  duplicate: () => void;
+  deleteSelected: () => void;
+}
 
 export interface ItemAabb {
   minX: number;
@@ -34,6 +48,21 @@ export function alignBoardItemsInPlace(
   }
 }
 
+function reorderSelectedItemsInPlace(
+  boardItems: BoardItem[],
+  selectedIds: ReadonlySet<string>,
+  placement: 'back' | 'front'
+): void {
+  if (boardItems.length === 0 || selectedIds.size === 0) return;
+  const sorted = [...boardItems].sort((a, b) => (a.zIndex || 0) - (b.zIndex || 0));
+  const selected = sorted.filter((it) => selectedIds.has(it.id));
+  const others = sorted.filter((it) => !selectedIds.has(it.id));
+  const ordered = placement === 'back' ? [...selected, ...others] : [...others, ...selected];
+  ordered.forEach((it, idx) => {
+    it.zIndex = idx + 1;
+  });
+}
+
 /**
  * Re-indexes all board items 1..N placing selected items strictly behind unselected items
  * while preserving relative z-order within each group.
@@ -42,14 +71,7 @@ export function sendItemsToBackInPlace(
   boardItems: BoardItem[],
   selectedIds: ReadonlySet<string>
 ): void {
-  if (boardItems.length === 0 || selectedIds.size === 0) return;
-  const sorted = [...boardItems].sort((a, b) => (a.zIndex || 0) - (b.zIndex || 0));
-  const selected = sorted.filter((it) => selectedIds.has(it.id));
-  const others = sorted.filter((it) => !selectedIds.has(it.id));
-  const ordered = [...selected, ...others];
-  ordered.forEach((it, idx) => {
-    it.zIndex = idx + 1;
-  });
+  reorderSelectedItemsInPlace(boardItems, selectedIds, 'back');
 }
 
 /**
@@ -60,14 +82,7 @@ export function bringItemsToFrontInPlace(
   boardItems: BoardItem[],
   selectedIds: ReadonlySet<string>
 ): void {
-  if (boardItems.length === 0 || selectedIds.size === 0) return;
-  const sorted = [...boardItems].sort((a, b) => (a.zIndex || 0) - (b.zIndex || 0));
-  const others = sorted.filter((it) => !selectedIds.has(it.id));
-  const selected = sorted.filter((it) => selectedIds.has(it.id));
-  const ordered = [...others, ...selected];
-  ordered.forEach((it, idx) => {
-    it.zIndex = idx + 1;
-  });
+  reorderSelectedItemsInPlace(boardItems, selectedIds, 'front');
 }
 
 export function summarizeBoardItemsForClipboard(items: readonly BoardItem[]): string {
@@ -117,4 +132,31 @@ export function cloneItemsForPaste(
     copy.zIndex = z++;
     return copy;
   });
+}
+
+/**
+ * Updates `board.deletedItemIds` tombstones when replacing `previousItems` with `nextItems`
+ * (e.g., on undo/redo): clears tombstones for restored items and records tombstones for removed items.
+ */
+export function reconcileDeletedItemIds(
+  board: Pick<Board, 'deletedItemIds'>,
+  previousItems: readonly BoardItem[],
+  nextItems: readonly BoardItem[],
+  now = Date.now()
+): void {
+  const nextIds = new Set(nextItems.map((item) => item.id));
+  if (board.deletedItemIds) {
+    for (const id of nextIds) {
+      delete board.deletedItemIds[id];
+    }
+  }
+  for (const prevItem of previousItems) {
+    if (!nextIds.has(prevItem.id)) {
+      if (!board.deletedItemIds) board.deletedItemIds = {};
+      board.deletedItemIds[prevItem.id] = now;
+    }
+  }
+  if (board.deletedItemIds && Object.keys(board.deletedItemIds).length === 0) {
+    delete board.deletedItemIds;
+  }
 }

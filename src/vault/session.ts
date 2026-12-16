@@ -31,7 +31,12 @@ import {
   verifySessionKeyPassphrase,
 } from './crypto';
 import { mergeVaultPayloads, normalizeVaultPayload } from './payload';
+import {
+  applyAndRenderPayload,
+  evaluateIncomingEnvelopeGuards,
+} from './session-guards';
 import { createNoopTabCoordinator, type VaultTabCoordinator } from './tab-sync';
+import { createAsyncQueue } from '../utils';
 
 export const LEGACY_DEFAULT_DEVICE_SECRET = 'crypsy-local-device-default-key-v1';
 
@@ -116,6 +121,7 @@ interface PendingImportState {
   stamp?: CloudFileStamp | undefined;
   /** True when user clicked "Load Cloud Copy" or confirmed import explicitly */
   bypassRollbackGuard?: boolean | undefined;
+  fromLocalTab?: boolean | undefined;
 }
 
 const DEFAULT_LOCK_FLUSH_TIMEOUT_MS = 5000;
@@ -130,10 +136,6 @@ export const DEFAULT_WEBCRYPTO_ADAPTER: VaultCryptoAdapter = {
   isValidEncryptedEnvelope,
 };
 
-function isPayloadEmpty(payload: VaultPayload): boolean {
-  return payload.notes.length === 0 && (payload.boards?.length ?? 0) === 0;
-}
-
 export class VaultSession {
   private readonly cache: VaultCacheStorage;
   private readonly cloud: VaultCloudAdapter;
@@ -147,7 +149,7 @@ export class VaultSession {
   private isLocking = false;
 
   /** Serialized FIFO queue for all mutating session I/O (saves, remote applies, conflicts, unlocks). */
-  private opChain: Promise<void> = Promise.resolve();
+  private readonly runSerialized = createAsyncQueue();
 
   private activePersistPromise: Promise<void> | null = null;
   private persistAgainRequested = false;
@@ -181,7 +183,9 @@ export class VaultSession {
 
     this.unsubscribeTabSync = this.tabs.onRemoteTabUpdated((notice) => {
       if (notice.fingerprint === this.knownCacheFingerprint) return;
-      void this.handlePeerTabNotice(notice.fingerprint, notice.at);
+      void this.handlePeerTabNotice(notice.fingerprint, notice.at).catch((err) => {
+        console.warn('Peer tab sync notice failed:', err);
+      });
     });
   }
 
@@ -227,15 +231,6 @@ export class VaultSession {
     this.host.onConflictChanged(conflict);
   }
 
-  private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
-    const next = this.opChain.then(fn, fn);
-    this.opChain = next.then(
-      () => undefined,
-      () => undefined
-    );
-    return next;
-  }
-
   private recordAcceptedEnvelopeStats(envelope: EncryptedEnvelope): void {
     const rev = envelope.revision ?? 0;
     const ver = envelope.version ?? 1;
@@ -259,6 +254,41 @@ export class VaultSession {
     });
   }
 
+  private refreshExistingConflict(
+    remoteEnvelope: EncryptedEnvelope,
+    remoteStamp: CloudFileStamp,
+    fromLocalTab = false
+  ): boolean {
+    if (!this.pendingConflict) {
+      return false;
+    }
+    // Never overwrite a real remote cloud conflict payload with a local-tab cache notice
+    if (fromLocalTab) {
+      return true;
+    }
+    this.cloud.markRemoteFingerprintNotified?.(remoteStamp.fingerprint);
+    this.setConflict({
+      remoteEnvelope,
+      remoteStamp,
+      message: this.pendingConflict.message,
+    });
+    return true;
+  }
+
+  private escalateSyncConflict(
+    remoteEnvelope: EncryptedEnvelope,
+    remoteStamp: CloudFileStamp,
+    message: string
+  ): void {
+    this.cloud.markRemoteFingerprintNotified?.(remoteStamp.fingerprint);
+    this.setConflict({
+      remoteEnvelope,
+      remoteStamp,
+      message,
+    });
+    this.setSaveStatus({ state: 'conflict', message });
+  }
+
   private checkIncomingGuards(
     envelope: EncryptedEnvelope,
     normalized: VaultPayload,
@@ -268,53 +298,43 @@ export class VaultSession {
       bypassRollbackGuard?: boolean | undefined;
     }
   ): { allowed: true } | { allowed: false; reason: string } {
-    if (options.source === 'file') {
-      return { allowed: true };
-    }
-
     const syncMeta = this.cache.loadSyncMeta();
+    const prompts = evaluateIncomingEnvelopeGuards({
+      envelope,
+      payload: normalized,
+      wasNonEmpty: options.wasNonEmpty,
+      source: options.source,
+      bypassRollbackGuard: options.bypassRollbackGuard,
+      highestAcceptedRevision: this.highestAcceptedRevision,
+      highestAcceptedVersion: this.highestAcceptedVersion,
+      cachedHighestRevision: syncMeta.highestAcceptedRevision ?? 0,
+      cachedHighestVersion: syncMeta.highestAcceptedVersion ?? 1,
+      lastEnvelopeRevision: this.host.lastEncryptedEnvelope?.revision ?? 0,
+      lastEnvelopeVersion: this.host.lastEncryptedEnvelope?.version ?? 1,
+    });
+
+    const incomingRev = envelope.revision ?? 0;
     const knownMaxRev = Math.max(
       this.highestAcceptedRevision,
       syncMeta.highestAcceptedRevision ?? 0,
       this.host.lastEncryptedEnvelope?.revision ?? 0
     );
-    const knownMaxVer = Math.max(
-      this.highestAcceptedVersion,
-      syncMeta.highestAcceptedVersion ?? 1,
-      this.host.lastEncryptedEnvelope?.version ?? 1
-    );
-    const incomingRev = envelope.revision ?? 0;
-    const incomingVer = envelope.version ?? 1;
 
-    if (!options.bypassRollbackGuard && knownMaxRev > 0 && incomingRev < knownMaxRev) {
-      const ok = this.host.confirmAction(
-        `Warning: The incoming cloud vault is an older revision (rev ${incomingRev}) than your last accepted vault (rev ${knownMaxRev}). Loading it could roll back recent edits. Continue?`
-      );
-      if (!ok) {
-        return {
-          allowed: false,
-          reason: `Refused to roll back from revision ${knownMaxRev} to older revision ${incomingRev}.`,
-        };
-      }
-    }
-
-    if (!options.bypassRollbackGuard && knownMaxVer >= 2 && incomingVer < 2) {
-      const ok = this.host.confirmAction(
-        'Warning: The incoming cloud vault uses an unauthenticated v1 envelope format while this device previously used authenticated v2 envelopes. Continue?'
-      );
-      if (!ok) {
-        return {
-          allowed: false,
-          reason: 'Refused to downgrade from authenticated v2 envelope to legacy v1 format.',
-        };
-      }
-    }
-
-    if (!options.bypassRollbackGuard && options.wasNonEmpty && isPayloadEmpty(normalized)) {
-      const ok = this.host.confirmAction(
-        'Warning: The incoming cloud vault contains 0 notes and 0 boards, which would replace your currently loaded vault. Continue?'
-      );
-      if (!ok) {
+    for (const decision of prompts) {
+      if (decision.action !== 'confirm') continue;
+      if (!this.host.confirmAction(decision.message)) {
+        if (decision.kind === 'rollback') {
+          return {
+            allowed: false,
+            reason: `Refused to roll back from revision ${knownMaxRev} to older revision ${incomingRev}.`,
+          };
+        }
+        if (decision.kind === 'downgrade') {
+          return {
+            allowed: false,
+            reason: 'Refused to downgrade from authenticated v2 envelope to legacy v1 format.',
+          };
+        }
         return {
           allowed: false,
           reason: 'Refused to replace a non-empty vault with an empty cloud vault.',
@@ -491,22 +511,14 @@ export class VaultSession {
 
       // Step 4: Apply state and render UI FIRST (before writing cache or cloud!)
       const prevEnvelope = this.host.lastEncryptedEnvelope;
-      this.host.sessionKey = sessionKey;
-      this.host.lastEncryptedEnvelope = target;
-      this.host.applyPayload(normalized);
-
-      try {
-        this.host.renderAll();
-        this.host.refreshBoardFromExternal();
-      } catch (renderErr) {
-        // Roll back unlocked state so sensitive data is not left behind lock screen
-        this.host.clearSensitiveStateAndDom();
-        this.host.sessionKey = null;
-        this.host.lastEncryptedEnvelope = prevEnvelope;
-        throw new Error(
-          `Vault decrypted, but rendering failed: ${renderErr instanceof Error ? renderErr.message : String(renderErr)}`
-        );
-      }
+      applyAndRenderPayload({
+        host: this.host,
+        normalized,
+        targetEnvelope: target,
+        prevEnvelope,
+        nextSessionKey: sessionKey,
+        wrapRenderError: true,
+      });
 
       if (this.lockGeneration !== gen) {
         this.host.clearSensitiveStateAndDom();
@@ -521,7 +533,7 @@ export class VaultSession {
       this.recordAcceptedEnvelopeStats(target);
 
       const targetFp = envelopeFingerprint(target);
-      if (pending) {
+      if (pending && !(pending.source === 'cloud' && pending.fromLocalTab)) {
         await this.tabs.withExclusiveLock(async () => {
           try {
             await this.cache.saveEnvelope(target);
@@ -568,6 +580,9 @@ export class VaultSession {
           lastSyncedFingerprint: syncMeta.lastSyncedFingerprint,
           hasUnsyncedLocalChanges: syncMeta.hasUnsyncedLocalChanges,
         });
+        if (pending?.fromLocalTab && !syncMeta.hasUnsyncedLocalChanges) {
+          this.setSaveStatus({ state: 'saved', at: Date.now() });
+        }
       }
 
       if (this.lockGeneration !== gen) {
@@ -808,27 +823,17 @@ export class VaultSession {
           return 'cancelled';
         }
 
-        // M8: Render BEFORE committing to cache or cloud; roll back if rendering throws!
+        // Render BEFORE committing to cache or cloud; roll back if rendering throws!
         const prevPayload = structuredClone(this.host.getPayloadSnapshot());
         const prevEnvelope = this.host.lastEncryptedEnvelope;
-        this.host.lastEncryptedEnvelope = rawEnvelope;
-        this.host.applyPayload(normalized);
-
-        try {
-          this.host.renderAll();
-          this.host.refreshBoardFromExternal();
-        } catch (renderErr) {
-          this.host.lastEncryptedEnvelope = prevEnvelope;
-          this.host.applyPayload(prevPayload);
-          try {
-            this.host.renderAll();
-          } catch {
-            // ignore secondary render failure
-          }
-          throw new Error(
-            `Vault decrypted, but rendering failed: ${renderErr instanceof Error ? renderErr.message : String(renderErr)}`
-          );
-        }
+        applyAndRenderPayload({
+          host: this.host,
+          normalized,
+          targetEnvelope: rawEnvelope,
+          prevEnvelope,
+          prevPayload,
+          wrapRenderError: true,
+        });
 
         if (this.lockGeneration !== gen || this.host.sessionKey !== activeKey) {
           return 'cancelled';
@@ -854,7 +859,7 @@ export class VaultSession {
         if (options.source === 'file' && this.cloud.isConnected()) {
           const writeRes = await this.cloud.writeVault(rawEnvelope, { force: true });
           this.handleCloudWriteOutcome(writeRes, rawEnvelope);
-        } else if (options.source === 'cloud' && options.stamp) {
+        } else if (options.source === 'cloud' && options.stamp && !options.fromLocalTab) {
           this.cloud.markRemoteStampAccepted(options.stamp);
           this.knownSyncedFingerprint = options.stamp.fingerprint;
           this.saveSyncMetaWithHighWater({
@@ -876,6 +881,7 @@ export class VaultSession {
           this.pendingImport = { envelope: rawEnvelope, source: 'file' };
           await this.lockInternal({
             flushPending: true,
+            alreadySerialized: true,
             errorMsg: this.cloud.isConnected()
               ? 'Imported file uses a different passphrase. Enter its passphrase to open and replace both your local and cloud vaults, or cancel to return to your previous vault.'
               : 'Imported file uses a different passphrase. Enter its passphrase to open, or cancel to return to your previous vault.',
@@ -887,9 +893,11 @@ export class VaultSession {
           envelope: rawEnvelope,
           source: 'cloud',
           stamp: options.stamp,
+          fromLocalTab: options.fromLocalTab,
         };
         await this.lockInternal({
           flushPending: false,
+          alreadySerialized: true,
           errorMsg:
             'Vault passphrase changed on another device (or envelope changed). Enter the passphrase to unlock, or cancel to keep your local cached vault.',
         });
@@ -904,6 +912,7 @@ export class VaultSession {
       source: options.source,
       stamp: options.stamp,
       bypassRollbackGuard: options.bypassRollbackGuard,
+      fromLocalTab: options.fromLocalTab,
     };
     this.pendingLegacyUpgradePayload = null;
     const hasPrevious = this.host.lastEncryptedEnvelope !== null;
@@ -1057,37 +1066,41 @@ export class VaultSession {
       this.knownCacheFingerprint = localFp;
       this.host.lastEncryptedEnvelope = envelope;
       this.recordAcceptedEnvelopeStats(envelope);
-      this.tabs.notifyVaultUpdated(localFp, envelope.revision ?? nextRevision);
 
-      const connStatus = this.cloud.getConnectionStatus();
-      if (connStatus === 'connected') {
-        // H6: Pass this tab's own `knownSyncedFingerprint` rather than trusting shared localStorage
-        const writeRes = await this.cloud.writeVault(envelope, {
-          force: options.forceCloudWrite,
-          expectedFingerprint: this.knownSyncedFingerprint,
-        });
-        return this.handleCloudWriteOutcome(writeRes, envelope);
-      }
-      if (connStatus === 'needs_permission') {
+      try {
+        const connStatus = this.cloud.getConnectionStatus();
+        if (connStatus === 'connected') {
+          // H6: Pass this tab's own `knownSyncedFingerprint` rather than trusting shared localStorage
+          const writeRes = await this.cloud.writeVault(envelope, {
+            force: options.forceCloudWrite,
+            expectedFingerprint: this.knownSyncedFingerprint,
+          });
+          return this.handleCloudWriteOutcome(writeRes, envelope);
+        }
+        if (connStatus === 'needs_permission') {
+          this.saveSyncMetaWithHighWater({
+            lastSyncedFingerprint: this.knownSyncedFingerprint,
+            hasUnsyncedLocalChanges: true,
+          });
+          this.setSaveStatus({
+            state: 'needs_permission',
+            message: 'Saved locally — reconnect cloud folder to sync.',
+          });
+          this.host.onCloudStatusChanged('needs_permission');
+          return 'needs_permission';
+        }
+
+        this.knownSyncedFingerprint = null;
         this.saveSyncMetaWithHighWater({
-          lastSyncedFingerprint: this.knownSyncedFingerprint,
-          hasUnsyncedLocalChanges: true,
+          lastSyncedFingerprint: null,
+          hasUnsyncedLocalChanges: false,
         });
-        this.setSaveStatus({
-          state: 'needs_permission',
-          message: 'Saved locally — reconnect cloud folder to sync.',
-        });
-        this.host.onCloudStatusChanged('needs_permission');
-        return 'needs_permission';
+        this.setSaveStatus({ state: 'saved', at: Date.now() });
+        return 'saved';
+      } finally {
+        // Notify peer tabs only after local sync metadata / cloud outcome settles
+        this.tabs.notifyVaultUpdated(localFp, envelope.revision ?? nextRevision);
       }
-
-      this.knownSyncedFingerprint = null;
-      this.saveSyncMetaWithHighWater({
-        lastSyncedFingerprint: null,
-        hasUnsyncedLocalChanges: false,
-      });
-      this.setSaveStatus({ state: 'saved', at: Date.now() });
-      return 'saved';
     });
   }
 
@@ -1163,6 +1176,7 @@ export class VaultSession {
   }
 
   private async handlePeerTabNotice(fingerprint: string, at: number): Promise<void> {
+    if (fingerprint && fingerprint === this.knownCacheFingerprint) return;
     const latest = await this.cache.loadEnvelope().catch(() => null);
     if (!latest) return;
     const actualFp = envelopeFingerprint(latest);
@@ -1191,31 +1205,21 @@ export class VaultSession {
     }
 
     // H3: If a conflict is already active, NEVER auto-apply or clear the conflict banner!
-    if (this.pendingConflict !== null) {
-      this.cloud.markRemoteFingerprintNotified?.(stamp.fingerprint);
-      this.setConflict({
-        remoteEnvelope: envelope,
-        remoteStamp: stamp,
-        message: this.pendingConflict.message,
-      });
+    if (this.refreshExistingConflict(envelope, stamp, options.fromLocalTab)) {
       return;
     }
 
-    // H3: If local cache has unsynced edits (whether unlocked OR locked!), raise conflict instead of clobbering!
+    // If local cache has unsynced edits (whether unlocked OR locked!), raise conflict instead of clobbering!
     const syncMeta = this.cache.loadSyncMeta();
     if (syncMeta.hasUnsyncedLocalChanges && !options.fromLocalTab) {
       if (stamp.fingerprint === this.knownSyncedFingerprint) {
         return;
       }
-      this.cloud.markRemoteFingerprintNotified?.(stamp.fingerprint);
-      const msg =
-        'Sync conflict: another device updated vault.crypsy.json while you have unsynced local changes.';
-      this.setConflict({
-        remoteEnvelope: envelope,
-        remoteStamp: stamp,
-        message: msg,
-      });
-      this.setSaveStatus({ state: 'conflict', message: msg });
+      this.escalateSyncConflict(
+        envelope,
+        stamp,
+        'Sync conflict: another device updated vault.crypsy.json while you have unsynced local changes.'
+      );
       return;
     }
 
@@ -1260,27 +1264,20 @@ export class VaultSession {
       const next = this.pendingExternalUpdate;
       this.pendingExternalUpdate = null;
 
-      if (this.pendingConflict !== null) {
-        this.cloud.markRemoteFingerprintNotified?.(next.stamp.fingerprint);
-        this.setConflict({
-          remoteEnvelope: next.envelope,
-          remoteStamp: next.stamp,
-          message: this.pendingConflict.message,
-        });
+      if (this.refreshExistingConflict(next.envelope, next.stamp, next.fromLocalTab)) {
         return;
       }
 
       const syncMeta = this.cache.loadSyncMeta();
       if (syncMeta.hasUnsyncedLocalChanges && this.host.sessionKey && !next.fromLocalTab) {
-        this.cloud.markRemoteFingerprintNotified?.(next.stamp.fingerprint);
-        const msg =
-          'Sync conflict: another device updated vault.crypsy.json while you were editing.';
-        this.setConflict({
-          remoteEnvelope: next.envelope,
-          remoteStamp: next.stamp,
-          message: msg,
-        });
-        this.setSaveStatus({ state: 'conflict', message: msg });
+        if (next.stamp.fingerprint === this.knownSyncedFingerprint) {
+          return;
+        }
+        this.escalateSyncConflict(
+          next.envelope,
+          next.stamp,
+          'Sync conflict: another device updated vault.crypsy.json while you were editing.'
+        );
         return;
       }
 
@@ -1298,13 +1295,7 @@ export class VaultSession {
       return;
     }
 
-    if (this.pendingConflict !== null) {
-      this.cloud.markRemoteFingerprintNotified?.(stamp.fingerprint);
-      this.setConflict({
-        remoteEnvelope: envelope,
-        remoteStamp: stamp,
-        message: this.pendingConflict.message,
-      });
+    if (this.refreshExistingConflict(envelope, stamp, fromLocalTab)) {
       return;
     }
 
@@ -1343,10 +1334,13 @@ export class VaultSession {
           throw err;
         }
         // Remote vault passphrase changed (or envelope tampered) -> hold pending & lock without clobbering cache
-        this.pendingImport = { envelope, source: 'cloud', stamp };
-        this.cloud.markRemoteFingerprintNotified?.(stamp.fingerprint);
+        this.pendingImport = { envelope, source: 'cloud', stamp, fromLocalTab };
+        if (!fromLocalTab) {
+          this.cloud.markRemoteFingerprintNotified?.(stamp.fingerprint);
+        }
         await this.lockInternal({
           flushPending: false,
+          alreadySerialized: true,
           errorMsg:
             'Vault passphrase changed on another device. Enter the new passphrase to unlock, or cancel to keep your local cached vault.',
         });
@@ -1357,29 +1351,18 @@ export class VaultSession {
       if (this.lockGeneration !== gen || this.host.sessionKey !== activeKey || this.isLocking) {
         return;
       }
-      const currentConflict = this.getPendingConflict();
-      if (currentConflict !== null) {
-        this.cloud.markRemoteFingerprintNotified?.(stamp.fingerprint);
-        this.setConflict({
-          remoteEnvelope: envelope,
-          remoteStamp: stamp,
-          message: currentConflict.message,
-        });
+      if (this.refreshExistingConflict(envelope, stamp, fromLocalTab)) {
         return;
       }
       if (
         this.localWriteCounter !== writeCounterBefore ||
         (!fromLocalTab && this.cache.loadSyncMeta().hasUnsyncedLocalChanges)
       ) {
-        this.cloud.markRemoteFingerprintNotified?.(stamp.fingerprint);
-        const msg =
-          'Sync conflict: another device updated vault.crypsy.json while you saved a local edit.';
-        this.setConflict({
-          remoteEnvelope: envelope,
-          remoteStamp: stamp,
-          message: msg,
-        });
-        this.setSaveStatus({ state: 'conflict', message: msg });
+        this.escalateSyncConflict(
+          envelope,
+          stamp,
+          'Sync conflict: another device updated vault.crypsy.json while you saved a local edit.'
+        );
         return;
       }
       if (this.host.isBusyEditing()) {
@@ -1393,34 +1376,20 @@ export class VaultSession {
         wasNonEmpty,
       });
       if (!guard.allowed) {
-        this.cloud.markRemoteFingerprintNotified?.(stamp.fingerprint);
-        this.setConflict({
-          remoteEnvelope: envelope,
-          remoteStamp: stamp,
-          message: guard.reason,
-        });
-        this.setSaveStatus({ state: 'conflict', message: guard.reason });
+        this.escalateSyncConflict(envelope, stamp, guard.reason);
         return;
       }
 
-      // M8: Render BEFORE committing cache!
+      // Render BEFORE committing cache!
       const prevPayload = structuredClone(this.host.getPayloadSnapshot());
       const prevEnvelope = this.host.lastEncryptedEnvelope;
-      this.host.lastEncryptedEnvelope = envelope;
-      this.host.applyPayload(normalized);
-      try {
-        this.host.renderAll();
-        this.host.refreshBoardFromExternal();
-      } catch (renderErr) {
-        this.host.lastEncryptedEnvelope = prevEnvelope;
-        this.host.applyPayload(prevPayload);
-        try {
-          this.host.renderAll();
-        } catch {
-          // ignore
-        }
-        throw renderErr;
-      }
+      applyAndRenderPayload({
+        host: this.host,
+        normalized,
+        targetEnvelope: envelope,
+        prevEnvelope,
+        prevPayload,
+      });
 
       if (this.lockGeneration !== gen || this.host.sessionKey !== activeKey) {
         return;
@@ -1526,15 +1495,11 @@ export class VaultSession {
         }
 
         // Both local and cloud diverged -> surface conflict
-        this.cloud.markRemoteFingerprintNotified?.(cloudFp);
-        const msg =
-          'Sync conflict: both this device and your cloud folder changed while disconnected.';
-        this.setConflict({
-          remoteEnvelope: readRes.envelope,
-          remoteStamp: readRes.stamp,
-          message: msg,
-        });
-        this.setSaveStatus({ state: 'conflict', message: msg });
+        this.escalateSyncConflict(
+          readRes.envelope,
+          readRes.stamp,
+          'Sync conflict: both this device and your cloud folder changed while disconnected.'
+        );
         return { reconnected: true };
       }
 
@@ -1661,6 +1626,7 @@ export class VaultSession {
     flushPending?: boolean;
     errorMsg?: string;
     timeoutMs?: number;
+    alreadySerialized?: boolean;
   } = {}): Promise<void> {
     const flushPending = Boolean(options.flushPending);
     const timeoutMs = options.timeoutMs ?? DEFAULT_LOCK_FLUSH_TIMEOUT_MS;
@@ -1705,7 +1671,8 @@ export class VaultSession {
       if (snapshotToEncrypt !== null) {
         // Enqueue the pre-wipe snapshot AFTER any currently in-flight write completes.
         // Uses ONLY captured immutable snapshot + captured key; NEVER reads live wiped state!
-        flushPromise = this.runSerialized(async () => {
+        // When already inside `opChain` (e.g. from importEnvelopeInternal), run directly to avoid self-deadlock.
+        const runFlush = async (): Promise<void> => {
           try {
             await this.writeSnapshotInternal(snapshotToEncrypt, keyForFlush, {
               forceCloudWrite: hadQueuedForce,
@@ -1718,8 +1685,9 @@ export class VaultSession {
               lockWarning ??
               `Vault locked, but saving your latest draft failed: ${err instanceof Error ? err.message : String(err)}`;
           }
-        });
-      } else if (existingPersist !== null) {
+        };
+        flushPromise = options.alreadySerialized ? runFlush() : this.runSerialized(runFlush);
+      } else if (existingPersist !== null && !options.alreadySerialized) {
         flushPromise = existingPersist.catch(() => {
           // status already surfaced
         });

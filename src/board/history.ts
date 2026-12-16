@@ -4,7 +4,7 @@
 
 import type { BoardItem } from '../types';
 
-function cloneBoardItems(items: BoardItem[]): BoardItem[] {
+export function cloneBoardItems(items: BoardItem[]): BoardItem[] {
   return structuredClone(items);
 }
 

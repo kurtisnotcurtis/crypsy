@@ -4,10 +4,11 @@ import { describe, it } from 'node:test';
 import {
   buildBoardContextMenuEntries,
   buildNoteContextMenuEntries,
+  buildTagContextMenuEntries,
 } from '../src/ui/app-context-menus';
 import { parseStoredPreferences, validateNewPassphrase } from '../src/preferences';
 import { filterBoards, filterNotes } from '../src/search-filter';
-import type { ActiveFilter, Board, EncryptedEnvelope, Note } from '../src/types';
+import type { ActiveFilter, Board, EncryptedEnvelope, Note, VaultPayload, VaultSessionKey } from '../src/types';
 import {
   deleteTagInVault,
   duplicateBoardInList,
@@ -22,6 +23,7 @@ import {
   normalizeSafeHttpUrl,
   normalizeVaultPayload,
 } from '../src/vault/payload';
+import { applyAndRenderPayload, evaluateIncomingEnvelopeGuards } from '../src/vault/session-guards';
 
 const sampleNotes: Note[] = [
   {
@@ -203,6 +205,16 @@ describe('vault search, mutations, preferences & menus', () => {
     assert.equal(
       boardMenuWithRename.some((e) => e.type === 'action' && e.id === 'rename-board'),
       true
+    );
+
+    const tagMenu = buildTagContextMenuEntries('work', {
+      onFilter: noop,
+      onRename: noop,
+      onDelete: noop,
+    });
+    assert.deepEqual(
+      tagMenu.filter((e) => e.type === 'action').map((e) => e.id),
+      ['filter-tag', 'rename-tag', 'delete-tag']
     );
   });
 
@@ -542,5 +554,185 @@ describe('vault search, mutations, preferences & menus', () => {
     const tieNew = mk(4, '2026-11-23T15:00:00.000Z');
     const pickedTie = pickBestNativeVaultCandidate([tieOld, tieNew]);
     assert.equal(pickedTie?.envelope.updatedAt, '2026-11-23T15:00:00.000Z');
+  });
+
+  it('rejects null, empty string, and boolean coercions in numeric payload normalization', () => {
+    const now = 1_700_000_000_000;
+    const normalized = normalizeVaultPayload(
+      {
+        notes: [
+          {
+            id: 'n-coerce',
+            title: 'Coerce',
+            description: 'Body',
+            tags: [],
+            createdAt: null,
+            updatedAt: '',
+          },
+        ],
+        boards: [
+          {
+            id: 'b-coerce',
+            title: 'Board',
+            tags: [],
+            viewport: { panX: 0, panY: 0, zoom: false },
+            items: [
+              {
+                id: 't-coerce',
+                type: 'text',
+                x: 0,
+                y: 0,
+                width: null,
+                height: false,
+                rotation: 0,
+                zIndex: 1,
+                content: 'hi',
+                align: 'left',
+                fontSize: true,
+              },
+            ],
+            createdAt: false,
+            updatedAt: true,
+          },
+        ],
+      },
+      now
+    );
+
+    const note = normalized.notes[0]!;
+    assert.equal(note.createdAt, now);
+    assert.equal(note.updatedAt, now);
+
+    const board = normalized.boards![0]!;
+    assert.equal(board.viewport.zoom, 1);
+    assert.equal(board.createdAt, now);
+    assert.equal(board.updatedAt, now);
+
+    const textItem = board.items[0]!;
+    assert.equal(textItem.width, 240);
+    assert.equal(textItem.height, undefined);
+    if (textItem.type === 'text') {
+      assert.equal(textItem.fontSize, 15);
+    }
+  });
+
+  it('evaluates incoming envelope guards and rolls back failed render commits cleanly', () => {
+    const mkEnv = (version: number, revision: number): EncryptedEnvelope => ({
+      version,
+      appVersion: '1.7.2',
+      cipher: 'AES-256-GCM',
+      kdf: 'PBKDF2-SHA256',
+      iterations: 600000,
+      salt: Buffer.alloc(16, 1).toString('base64'),
+      iv: Buffer.alloc(12, 2).toString('base64'),
+      ciphertext: Buffer.alloc(16, 3).toString('base64'),
+      updatedAt: '2026-06-01T00:00:00.000Z',
+      revision,
+    });
+
+    const emptyPayload: VaultPayload = { notes: [], tags: [], boards: [] };
+    const decisions = evaluateIncomingEnvelopeGuards({
+      envelope: mkEnv(1, 2),
+      payload: emptyPayload,
+      wasNonEmpty: true,
+      source: 'cloud',
+      highestAcceptedRevision: 5,
+      highestAcceptedVersion: 2,
+      cachedHighestRevision: 0,
+      cachedHighestVersion: 1,
+      lastEnvelopeRevision: 0,
+      lastEnvelopeVersion: 1,
+    });
+    assert.deepEqual(
+      decisions.map((d) => (d.action === 'confirm' ? d.kind : d.action)),
+      ['rollback', 'downgrade', 'empty']
+    );
+
+    const bypassed = evaluateIncomingEnvelopeGuards({
+      envelope: mkEnv(1, 2),
+      payload: emptyPayload,
+      wasNonEmpty: true,
+      source: 'cloud',
+      bypassRollbackGuard: true,
+      highestAcceptedRevision: 5,
+      highestAcceptedVersion: 2,
+      cachedHighestRevision: 0,
+      cachedHighestVersion: 1,
+      lastEnvelopeRevision: 0,
+      lastEnvelopeVersion: 1,
+    });
+    assert.deepEqual(bypassed, []);
+
+    // Unlock path rollback clears sensitive DOM and resets sessionKey
+    const prevEnv = mkEnv(2, 1);
+    const nextEnv = mkEnv(2, 2);
+    const key: VaultSessionKey = { salt: nextEnv.salt, iterations: 600000, _handle: {} };
+    let applied: VaultPayload | null = null;
+    let cleared = 0;
+    const unlockHost = {
+      sessionKey: null as VaultSessionKey | null,
+      lastEncryptedEnvelope: prevEnv as EncryptedEnvelope | null,
+      applyPayload: (p: VaultPayload) => {
+        applied = p;
+      },
+      clearSensitiveStateAndDom: () => {
+        cleared++;
+        applied = null;
+      },
+      renderAll: () => {
+        throw new Error('DOM failure');
+      },
+      refreshBoardFromExternal: () => {},
+    };
+    assert.throws(
+      () =>
+        applyAndRenderPayload({
+          host: unlockHost,
+          normalized: { notes: [sampleNotes[0]!], tags: [], boards: [] },
+          targetEnvelope: nextEnv,
+          prevEnvelope: prevEnv,
+          nextSessionKey: key,
+          wrapRenderError: true,
+        }),
+      /Vault decrypted, but rendering failed: DOM failure/
+    );
+    assert.equal(unlockHost.sessionKey, null);
+    assert.equal(unlockHost.lastEncryptedEnvelope, prevEnv);
+    assert.equal(cleared, 1);
+    assert.equal(applied, null);
+
+    // Already-unlocked update rollback restores prevPayload without wiping sessionKey
+    const prevPayload: VaultPayload = { notes: [sampleNotes[0]!], tags: ['home'], boards: [] };
+    let livePayload = prevPayload;
+    let renderCalls = 0;
+    const updateHost = {
+      sessionKey: key as VaultSessionKey | null,
+      lastEncryptedEnvelope: prevEnv as EncryptedEnvelope | null,
+      applyPayload: (p: VaultPayload) => {
+        livePayload = p;
+      },
+      clearSensitiveStateAndDom: () => {
+        throw new Error('should not wipe session on unlocked update failure');
+      },
+      renderAll: () => {
+        renderCalls++;
+        if (renderCalls === 1) throw new Error('Render crash');
+      },
+      refreshBoardFromExternal: () => {},
+    };
+    assert.throws(
+      () =>
+        applyAndRenderPayload({
+          host: updateHost,
+          normalized: emptyPayload,
+          targetEnvelope: nextEnv,
+          prevEnvelope: prevEnv,
+          prevPayload,
+        }),
+      /Render crash/
+    );
+    assert.equal(updateHost.sessionKey, key);
+    assert.equal(updateHost.lastEncryptedEnvelope, prevEnv);
+    assert.equal(livePayload, prevPayload);
   });
 });

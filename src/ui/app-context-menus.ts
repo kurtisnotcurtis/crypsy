@@ -120,3 +120,37 @@ export function buildBoardContextMenuEntries(
     },
   ];
 }
+
+export interface TagContextMenuActions {
+  onFilter: () => void;
+  onRename: () => void;
+  onDelete: () => void | Promise<void>;
+}
+
+export function buildTagContextMenuEntries(
+  tag: string,
+  actions: TagContextMenuActions
+): ContextMenuEntry[] {
+  return [
+    {
+      type: 'action',
+      id: 'filter-tag',
+      label: `Filter by #${tag}`,
+      onSelect: actions.onFilter,
+    },
+    {
+      type: 'action',
+      id: 'rename-tag',
+      label: 'Rename Tag...',
+      onSelect: actions.onRename,
+    },
+    { type: 'divider' },
+    {
+      type: 'action',
+      id: 'delete-tag',
+      label: `Delete #${tag}`,
+      danger: true,
+      onSelect: actions.onDelete,
+    },
+  ];
+}

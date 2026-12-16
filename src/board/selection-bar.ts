@@ -5,34 +5,21 @@
  */
 
 import { normalizeAngleDeg } from './geometry';
-import { renderInkSwatchButtonsHtml } from './ink-toolbar';
+import type { BoardItemCommands } from './ops';
+import { renderInkSwatchButtonsHtml } from './render';
 import type {
+  BoardAlignAxis,
   BoardItem,
   BoardStrokeItem,
-  BoardTextAlign,
   BoardTextItem,
   NoteColor,
 } from '../types';
 import { byId } from '../utils';
 
-export type BoardAlignAxis = 'left' | 'centerX' | 'right' | 'top' | 'centerY';
-
-export interface BoardSelectionBarHost {
+export interface BoardSelectionBarHost extends BoardItemCommands {
   updateColorDots: (pickerEl: HTMLElement, activeColor: NoteColor) => void;
-  onAdjustFontSize: (delta: number) => void;
-  onToggleBold: () => void;
-  onToggleItalic: () => void;
-  onSetTextAlign: (align: BoardTextAlign) => void;
-  onAdjustStrokeWidth: (delta: number) => void;
-  onSetStrokeColor: (color: string) => void;
-  onSetColor: (color: NoteColor) => void;
-  onRotateBy: (deltaDeg: number) => void;
-  onResetRotation: () => void;
-  onAlign: (axis: BoardAlignAxis) => void;
-  onBringToFront: () => void;
-  onSendToBack: () => void;
-  onDuplicate: () => void;
-  onDelete: () => void;
+  adjustFontSize: (delta: number) => void;
+  setStrokeColor: (color: string) => void;
 }
 
 interface SelectionBarElements {
@@ -97,7 +84,7 @@ export class BoardSelectionBar {
       deleteBtn: byId<HTMLButtonElement>('boardSelDeleteBtn'),
     };
 
-    this.els.strokeColorPicker.innerHTML = renderInkSwatchButtonsHtml(true);
+    this.els.strokeColorPicker.innerHTML = renderInkSwatchButtonsHtml();
     this.bindEvents();
   }
 
@@ -154,46 +141,46 @@ export class BoardSelectionBar {
   }
 
   private bindEvents(): void {
-    this.els.fontDecBtn.addEventListener('click', () => this.host.onAdjustFontSize(-2));
-    this.els.fontIncBtn.addEventListener('click', () => this.host.onAdjustFontSize(2));
-    this.els.boldBtn.addEventListener('click', () => this.host.onToggleBold());
-    this.els.italicBtn.addEventListener('click', () => this.host.onToggleItalic());
+    this.els.fontDecBtn.addEventListener('click', () => this.host.adjustFontSize(-2));
+    this.els.fontIncBtn.addEventListener('click', () => this.host.adjustFontSize(2));
+    this.els.boldBtn.addEventListener('click', () => this.host.toggleBold());
+    this.els.italicBtn.addEventListener('click', () => this.host.toggleItalic());
 
-    this.els.alignLeftBtn.addEventListener('click', () => this.host.onSetTextAlign('left'));
-    this.els.alignCenterBtn.addEventListener('click', () => this.host.onSetTextAlign('center'));
-    this.els.alignRightBtn.addEventListener('click', () => this.host.onSetTextAlign('right'));
+    this.els.alignLeftBtn.addEventListener('click', () => this.host.setTextAlign('left'));
+    this.els.alignCenterBtn.addEventListener('click', () => this.host.setTextAlign('center'));
+    this.els.alignRightBtn.addEventListener('click', () => this.host.setTextAlign('right'));
 
-    this.els.strokeDecBtn.addEventListener('click', () => this.host.onAdjustStrokeWidth(-1));
-    this.els.strokeIncBtn.addEventListener('click', () => this.host.onAdjustStrokeWidth(1));
+    this.els.strokeDecBtn.addEventListener('click', () => this.host.adjustStrokeWidth(-1));
+    this.els.strokeIncBtn.addEventListener('click', () => this.host.adjustStrokeWidth(1));
     this.els.strokeColorPicker.addEventListener('click', (e) => {
       const target = e.target as HTMLElement | null;
       const btn = target?.closest<HTMLElement>('[data-ink-color]');
       const color = btn?.getAttribute('data-ink-color');
-      if (color) this.host.onSetStrokeColor(color);
+      if (color) this.host.setStrokeColor(color);
     });
 
     this.els.colorPicker.addEventListener('click', (e) => {
       const target = e.target as HTMLElement | null;
       const dot = target?.closest('.color-dot');
       if (!dot) return;
-      this.host.onSetColor((dot.getAttribute('data-color') ?? 'default') as NoteColor);
+      this.host.setColor((dot.getAttribute('data-color') ?? 'default') as NoteColor);
     });
 
-    this.els.rotateLeftBtn.addEventListener('click', () => this.host.onRotateBy(-15));
-    this.els.rotateRightBtn.addEventListener('click', () => this.host.onRotateBy(15));
-    this.els.rotationLabel.addEventListener('click', () => this.host.onResetRotation());
+    this.els.rotateLeftBtn.addEventListener('click', () => this.host.rotateBy(-15));
+    this.els.rotateRightBtn.addEventListener('click', () => this.host.rotateBy(15));
+    this.els.rotationLabel.addEventListener('click', () => this.host.resetRotation());
 
     this.els.multiAlignGroup.addEventListener('click', (e) => {
       const target = e.target as HTMLElement | null;
       const btn = target?.closest<HTMLElement>('[data-board-align]');
       const axis = btn?.getAttribute('data-board-align') as BoardAlignAxis | null;
-      if (axis) this.host.onAlign(axis);
+      if (axis) this.host.align(axis);
     });
 
-    this.els.bringFrontBtn.addEventListener('click', () => this.host.onBringToFront());
-    this.els.sendBackBtn.addEventListener('click', () => this.host.onSendToBack());
-    this.els.duplicateBtn.addEventListener('click', () => this.host.onDuplicate());
-    this.els.deleteBtn.addEventListener('click', () => this.host.onDelete());
+    this.els.bringFrontBtn.addEventListener('click', () => this.host.bringToFront());
+    this.els.sendBackBtn.addEventListener('click', () => this.host.sendToBack());
+    this.els.duplicateBtn.addEventListener('click', () => this.host.duplicate());
+    this.els.deleteBtn.addEventListener('click', () => this.host.deleteSelected());
 
     // Prevent toolbar buttons from stealing focus/blurring active text editing
     this.els.bar.addEventListener('mousedown', (e) => {

@@ -69,7 +69,11 @@ export function savePreferencesFromState(state: AppState): void {
   for (const key of PREF_KEYS) {
     out[key] = state[key];
   }
-  localStorage.setItem(STORAGE_KEY_PREFS, JSON.stringify(out));
+  try {
+    localStorage.setItem(STORAGE_KEY_PREFS, JSON.stringify(out));
+  } catch (e) {
+    console.warn('Failed to save UI prefs:', e);
+  }
 }
 
 const WEAK_PASSPHRASES = new Set([
