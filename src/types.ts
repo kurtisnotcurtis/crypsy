@@ -49,6 +49,15 @@ export type BoardInkTool = (typeof BOARD_INK_TOOLS)[number];
 export const BOARD_GRID_STYLES = ['dots', 'grid', 'ruled', 'blank'] as const;
 export type BoardGridStyle = (typeof BOARD_GRID_STYLES)[number];
 
+export const BOARD_GRID_STYLE_LABELS: Record<BoardGridStyle, string> = {
+  dots: 'Dots',
+  grid: 'Grid',
+  ruled: 'Ruled',
+  blank: 'Blank',
+};
+
+export type BoardAlignAxis = 'left' | 'centerX' | 'right' | 'top' | 'centerY';
+
 export interface BoardItemBase {
   id: string;
   x: number;

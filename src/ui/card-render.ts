@@ -2,13 +2,14 @@
  * Crypsy — Workspace Card & Board Minimap Rendering Helpers
  */
 
-import { renderBlockedExternalImageHtml, renderBoardItemHtml } from '../board/render';
+import { getRotatedRectAabb } from '../board/geometry';
+import { renderBoardItemHtml } from '../board/render';
 import { renderMarkdownDescription } from '../markdown';
+import { renderBlockedExternalImageHtml } from '../media';
 import type { Board, Note } from '../types';
 import {
   escapeHtml,
   formatTimestamp,
-  getRotatedRectAabb,
   highlightText,
 } from '../utils';
 
@@ -21,11 +22,57 @@ export function renderImageOrPrivacyPlaceholderHtml(
   options: { className?: string; lazy?: boolean } = {}
 ): string {
   if (isAllowed(src)) {
-    const cls = options.className ? ` class="${options.className}"` : '';
+    const cls = options.className ? ` class="${escapeHtml(options.className)}"` : '';
     const lazyAttr = options.lazy ? ' loading="lazy"' : '';
     return `<img${cls} src="${escapeHtml(src)}" alt="${escapeHtml(alt)}" data-lightbox-src="${escapeHtml(src)}" referrerpolicy="no-referrer"${lazyAttr} />`;
   }
   return renderBlockedExternalImageHtml(src);
+}
+
+function renderCardTagsRowHtml(tags: string[] | undefined, searchQuery: string): string {
+  const list = tags || [];
+  if (list.length === 0) return '';
+  const chips = list
+    .map(
+      (tag) =>
+        `<span class="tag-chip" data-filter-tag="${escapeHtml(tag)}" title="Filter by #${escapeHtml(tag)}">#${highlightText(tag, searchQuery)}</span>`
+    )
+    .join('');
+  return `<div class="note-tags-row">${chips}</div>`;
+}
+
+function renderCardPinButtonHtml(id: string, pinned: boolean, kind: 'note' | 'board'): string {
+  const attr = kind === 'board' ? 'data-toggle-board-pin' : 'data-toggle-pin';
+  const label = `${pinned ? 'Unpin' : 'Pin'} ${kind}`;
+  return `<button
+          type="button"
+          class="icon-btn pin-btn note-card-pin ${pinned ? 'active' : ''}"
+          ${attr}="${escapeHtml(id)}"
+          title="${label}"
+          aria-label="${label}"
+        >
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <path d="M12 17v5"></path>
+            <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"></path>
+          </svg>
+        </button>`;
+}
+
+function renderCardDeleteButtonHtml(id: string, kind: 'note' | 'board'): string {
+  const attr = kind === 'board' ? 'data-delete-board' : 'data-delete-note';
+  const label = `Delete ${kind}`;
+  return `<button
+          type="button"
+          class="icon-btn danger-btn"
+          ${attr}="${escapeHtml(id)}"
+          title="${label}"
+          aria-label="${label}"
+        >
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <polyline points="3 6 5 6 21 6"></polyline>
+            <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
+          </svg>
+        </button>`;
 }
 
 export function createNoteCardHtml(
@@ -57,50 +104,23 @@ export function createNoteCardHtml(
         `</div>`
       : '';
 
-  const tagsHtml = (note.tags || [])
-    .map(
-      (tag) =>
-        `<span class="tag-chip" data-filter-tag="${escapeHtml(tag)}" title="Filter by #${escapeHtml(tag)}">#${highlightText(tag, searchQuery)}</span>`
-    )
-    .join('');
+  const tagsHtml = renderCardTagsRowHtml(note.tags, searchQuery);
 
   return `
     <article class="note-card" data-note-id="${escapeHtml(note.id)}" data-color="${escapeHtml(note.color || 'default')}">
       ${imagesHtml}
       <div class="note-card-header">
         <h3 class="note-card-title">${titleHtml || '<span style="color:var(--text-muted);font-weight:400">Untitled</span>'}</h3>
-        <button
-          type="button"
-          class="icon-btn pin-btn note-card-pin ${note.pinned ? 'active' : ''}"
-          data-toggle-pin="${escapeHtml(note.id)}"
-          title="${note.pinned ? 'Unpin note' : 'Pin note'}"
-          aria-label="${note.pinned ? 'Unpin note' : 'Pin note'}"
-        >
-          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-            <path d="M12 17v5"></path>
-            <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"></path>
-          </svg>
-        </button>
+        ${renderCardPinButtonHtml(note.id, note.pinned, 'note')}
       </div>
 
       ${descHtml ? `<div class="note-card-desc">${descHtml}</div>` : ''}
 
-      ${tagsHtml ? `<div class="note-tags-row">${tagsHtml}</div>` : ''}
+      ${tagsHtml}
 
       <div class="note-card-footer">
         <span class="note-card-date">Edited ${formatTimestamp(note.updatedAt)}</span>
-        <button
-          type="button"
-          class="icon-btn danger-btn"
-          data-delete-note="${escapeHtml(note.id)}"
-          title="Delete note"
-          aria-label="Delete note"
-        >
-          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-            <polyline points="3 6 5 6 21 6"></polyline>
-            <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
-          </svg>
-        </button>
+        ${renderCardDeleteButtonHtml(note.id, 'note')}
       </div>
     </article>
   `;
@@ -184,12 +204,7 @@ export function createBoardCardHtml(
   isAllowed: ExternalImageAllowedFn
 ): string {
   const titleHtml = board.title ? highlightText(board.title, searchQuery) : '';
-  const tagsHtml = (board.tags || [])
-    .map(
-      (tag) =>
-        `<span class="tag-chip" data-filter-tag="${escapeHtml(tag)}" title="Filter by #${escapeHtml(tag)}">#${highlightText(tag, searchQuery)}</span>`
-    )
-    .join('');
+  const tagsHtml = renderCardTagsRowHtml(board.tags, searchQuery);
 
   const itemCount = Number(board.items.length) || 0;
 
@@ -201,36 +216,14 @@ export function createBoardCardHtml(
           <h3 class="note-card-title">${titleHtml || '<span style="color:var(--text-muted);font-weight:400">Untitled Board</span>'}</h3>
           <span class="board-card-badge">Board</span>
         </div>
-        <button
-          type="button"
-          class="icon-btn pin-btn note-card-pin ${board.pinned ? 'active' : ''}"
-          data-toggle-board-pin="${escapeHtml(board.id)}"
-          title="${board.pinned ? 'Unpin board' : 'Pin board'}"
-          aria-label="${board.pinned ? 'Unpin board' : 'Pin board'}"
-        >
-          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-            <path d="M12 17v5"></path>
-            <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"></path>
-          </svg>
-        </button>
+        ${renderCardPinButtonHtml(board.id, board.pinned, 'board')}
       </div>
 
-      ${tagsHtml ? `<div class="note-tags-row">${tagsHtml}</div>` : ''}
+      ${tagsHtml}
 
       <div class="note-card-footer">
         <span class="note-card-date">${itemCount} item${itemCount === 1 ? '' : 's'} &bull; Edited ${formatTimestamp(board.updatedAt)}</span>
-        <button
-          type="button"
-          class="icon-btn danger-btn"
-          data-delete-board="${escapeHtml(board.id)}"
-          title="Delete board"
-          aria-label="Delete board"
-        >
-          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
-            <polyline points="3 6 5 6 21 6"></polyline>
-            <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
-          </svg>
-        </button>
+        ${renderCardDeleteButtonHtml(board.id, 'board')}
       </div>
     </article>
   `;

@@ -273,6 +273,7 @@ function createSharedBackend(opts: {
   let cloudCorruptMessage: string | null = null;
   let acceptedCloudFp: string | null = null;
   let notifiedCloudFp: string | null = null;
+  const acceptedStampCalls: Array<string | null> = [];
   let initialCloudRead = opts.initialCloudRead;
 
   const setCloudEnvelope = (envelope: EncryptedEnvelope): CloudFileStamp => {
@@ -344,6 +345,7 @@ function createSharedBackend(opts: {
     markRemoteStampAccepted(stamp) {
       acceptedCloudFp = stamp?.fingerprint ?? null;
       notifiedCloudFp = stamp?.fingerprint ?? null;
+      acceptedStampCalls.push(acceptedCloudFp);
     },
     markRemoteFingerprintNotified(fp) {
       notifiedCloudFp = fp;
@@ -371,6 +373,12 @@ function createSharedBackend(opts: {
     },
     get notifiedCloudFp() {
       return notifiedCloudFp;
+    },
+    get acceptedCloudFp() {
+      return acceptedCloudFp;
+    },
+    get acceptedStampCalls() {
+      return acceptedStampCalls;
     },
     setCloudEnvelope,
     setCloudCorrupt: (msg: string) => {
@@ -1222,6 +1230,89 @@ describe('VaultSession stateful reliability & security regressions', () => {
     assert.ok(h.latestConflict);
   });
 
+  it('wrong-passphrase file import with dirty draft flushes draft without opChain self-deadlock', async () => {
+    const h = createHarness({ initialCloudStatus: 'connected' });
+    await h.session.createOrUpgradeVault('setup', 'main-passphrase-123', {
+      notes: [makeNote('n1', 'Main Note')],
+      tags: [],
+      boards: [],
+    });
+
+    const otherFileEnv = await h.crypto.encryptForTest(
+      { notes: [makeNote('n-other', 'Imported Vault')], tags: [], boards: [] },
+      'different-passphrase-456',
+      { revision: 1 }
+    );
+    h.openDraftNote = makeNote('n-dirty', 'Dirty Draft Before Import');
+
+    const startedAt = Date.now();
+    const outcome = await h.session.importEnvelope(otherFileEnv, { source: 'file' });
+    const elapsedMs = Date.now() - startedAt;
+
+    assert.equal(outcome, 'needs_unlock');
+    assert.ok(
+      elapsedMs < 1500,
+      `Expected importEnvelope lock flush to complete quickly without timeout, took ${elapsedMs}ms`
+    );
+    assert.equal(h.sessionKey, null);
+    const lastLock = h.lockHistory[h.lockHistory.length - 1];
+    assert.ok(lastLock?.errorMsg?.includes('different passphrase'));
+    assert.equal(
+      h.lockHistory.some((entry) => entry.errorMsg?.includes('background save is still completing')),
+      false
+    );
+
+    // Cancel pending file import and unlock original vault -> dirty draft must be preserved
+    h.session.cancelPendingImport();
+    await h.session.unlockWithPassphrase('main-passphrase-123');
+    assert.ok(h.payload.notes.some((n) => n.id === 'n-dirty'));
+  });
+
+  it('locked peer-tab local-only update does not fabricate a cloud-synced stamp on unlock', async () => {
+    const bus = createSharedTabBus();
+    const backend = createSharedBackend({ initialCloudStatus: 'connected' });
+    const crypto = createFastCryptoAdapter();
+
+    const tabA = createHarness({
+      backend,
+      crypto,
+      tabs: bus.createCoordinator('peer-a'),
+    });
+    await tabA.session.createOrUpgradeVault('setup', 'peer-passphrase-123', {
+      notes: [makeNote('n1', 'Cloud Synced')],
+      tags: [],
+      boards: [],
+    });
+    const syncedFp = backend.syncMeta.lastSyncedFingerprint!;
+
+    const tabB = createHarness({
+      backend,
+      crypto,
+      tabs: bus.createCoordinator('peer-b'),
+    });
+    await tabB.session.init('connected');
+    const callsBefore = backend.acceptedStampCalls.length;
+    // Keep tabB locked while cloud loses permission and tabA saves locally
+    backend.setCloudStatus('needs_permission');
+    tabA.payload.notes.push(makeNote('n-local-only', 'Saved While Offline', 2000));
+    await tabA.session.persist();
+    // Allow microtasks from tab notice delivery to settle
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(backend.syncMeta.hasUnsyncedLocalChanges, true);
+    assert.equal(backend.syncMeta.lastSyncedFingerprint, syncedFp);
+
+    await tabB.session.unlockWithPassphrase('peer-passphrase-123');
+    assert.ok(tabB.payload.notes.some((n) => n.id === 'n-local-only'));
+    assert.equal(backend.acceptedStampCalls.length, callsBefore);
+    assert.equal(backend.acceptedCloudFp, syncedFp);
+    assert.equal(backend.syncMeta.hasUnsyncedLocalChanges, true);
+    assert.equal(backend.syncMeta.lastSyncedFingerprint, syncedFp);
+
+    tabA.session.dispose();
+    tabB.session.dispose();
+  });
+
   it('end-to-end real WebCrypto VaultSession create, lock-flush, unlock, and rekey', async () => {
     const backend = createSharedBackend({ initialCloudStatus: 'connected' });
     let sessionKey: VaultSessionKey | null = null;
@@ -1291,5 +1382,57 @@ describe('VaultSession stateful reliability & security regressions', () => {
     await session.lock({ flushPending: false });
     await session.unlockWithPassphrase('real-webcrypto-pass-2');
     assert.equal(payload.notes.length, 2);
+  });
+
+  it('peer-tab fromLocalTab notice does not overwrite an active pendingConflict', async () => {
+    const bus = createSharedTabBus();
+    const backend = createSharedBackend({ initialCloudStatus: 'connected' });
+    const crypto = createFastCryptoAdapter();
+
+    const tabA = createHarness({
+      backend,
+      crypto,
+      tabs: bus.createCoordinator('conflict-peer-a'),
+    });
+    await tabA.session.createOrUpgradeVault('setup', 'conflict-pass-123', {
+      notes: [makeNote('n1', 'Initial Note')],
+      tags: [],
+      boards: [],
+    });
+
+    const tabB = createHarness({
+      backend,
+      crypto,
+      tabs: bus.createCoordinator('conflict-peer-b'),
+    });
+    await tabB.session.init('connected');
+    await tabB.session.unlockWithPassphrase('conflict-pass-123');
+
+    const remoteKey = await crypto.createSessionKey('conflict-pass-123');
+    const remoteEnv = await crypto.encryptWithKey(
+      { notes: [makeNote('n-remote', 'Remote Cloud Edit', 3000)], tags: [], boards: [] },
+      remoteKey,
+      { revision: 5 }
+    );
+    const remoteStamp = backend.setCloudEnvelope(remoteEnv);
+
+    tabB.payload.notes.push(makeNote('n-local', 'TabB Unsynced Edit', 4000));
+    await tabB.session.persist();
+    assert.equal(tabB.session.getSaveStatus().state, 'conflict');
+    assert.ok(tabB.latestConflict !== null);
+    assert.equal(tabB.latestConflict!.remoteStamp.fingerprint, remoteStamp.fingerprint);
+
+    // Peer tabA saves locally -> broadcasts fromLocalTab notice while tabB has an active conflict
+    backend.setCloudStatus('needs_permission');
+    tabA.payload.notes.push(makeNote('n-peer', 'TabA Local Edit', 5000));
+    await tabA.session.persist();
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.ok(tabB.latestConflict !== null);
+    assert.equal(tabB.latestConflict!.remoteStamp.fingerprint, remoteStamp.fingerprint);
+    assert.equal(backend.notifiedCloudFp, remoteStamp.fingerprint);
+
+    tabA.session.dispose();
+    tabB.session.dispose();
   });
 });

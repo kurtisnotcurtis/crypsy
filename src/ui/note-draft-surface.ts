@@ -236,6 +236,7 @@ export function bindNoteDraftSurface(config: NoteDraftSurfaceConfig): NoteDraftS
     if (!rmBtn || !draft) return;
     const tag = rmBtn.getAttribute(removeTagAttr);
     if (!tag) return;
+    e.stopPropagation();
     draft.tags = draft.tags.filter((t) => t !== tag);
     onRenderTags();
   });
@@ -346,7 +347,7 @@ export function bindNoteDraftSurface(config: NoteDraftSurfaceConfig): NoteDraftS
 
   const closePopoversIfOutside = (target: Node | null): void => {
     if (!target) return;
-    if (!tagPopover.contains(target) && target !== tagBtn) {
+    if (!tagPopover.contains(target) && target !== tagBtn && !tagBtn.contains(target)) {
       tagPopover.classList.add('hidden');
     }
     if (

@@ -6,7 +6,7 @@
  */
 
 import type { EncryptedEnvelope } from '../types';
-import { envelopeFingerprint, isValidEncryptedEnvelope } from './crypto';
+import { compareEnvelopes, envelopeFingerprint, isValidEncryptedEnvelope } from './crypto';
 
 const STORAGE_KEY_VAULT = 'crypsy_encrypted_vault_v1';
 const STORAGE_KEY_VAULT_HISTORY = 'crypsy_encrypted_vault_history_v1';
@@ -51,25 +51,61 @@ function openKeyValueDB(dbName: string, storeName: string): Promise<IDBDatabase>
   });
 }
 
+function idbReqToPromise<T>(req: IDBRequest<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error ?? new Error('IndexedDB request failed'));
+  });
+}
+
+async function withIdbTransaction<T>(
+  dbName: string,
+  storeName: string,
+  mode: IDBTransactionMode,
+  run: (store: IDBObjectStore) => Promise<T> | T
+): Promise<T> {
+  let db: IDBDatabase | null = null;
+  try {
+    db = await openKeyValueDB(dbName, storeName);
+    const tx = db.transaction(storeName, mode);
+    const store = tx.objectStore(storeName);
+
+    const txDone = new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('IndexedDB transaction failed'));
+      tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
+    });
+    // Prevent unhandled rejection warnings when `run(store)` throws before `await txDone`
+    txDone.catch(() => {});
+
+    let result: T;
+    try {
+      result = await run(store);
+    } catch (err) {
+      try {
+        tx.abort();
+      } catch {
+        // Ignore if transaction already finished or aborted
+      }
+      throw err;
+    }
+
+    await txDone;
+    return result;
+  } finally {
+    db?.close();
+  }
+}
+
 export async function idbPut<T>(
   dbName: string,
   storeName: string,
   key: string,
   value: T
 ): Promise<void> {
-  let db: IDBDatabase | null = null;
-  try {
-    db = await openKeyValueDB(dbName, storeName);
-    await new Promise<void>((resolve, reject) => {
-      const tx = db!.transaction(storeName, 'readwrite');
-      tx.objectStore(storeName).put(value, key);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('IndexedDB write failed'));
-      tx.onabort = () => reject(tx.error ?? new Error('IndexedDB write aborted'));
-    });
-  } finally {
-    db?.close();
-  }
+  await withIdbTransaction(dbName, storeName, 'readwrite', (store) => {
+    store.put(value, key);
+  });
 }
 
 export async function idbGet<T>(
@@ -77,19 +113,10 @@ export async function idbGet<T>(
   storeName: string,
   key: string
 ): Promise<T | null> {
-  let db: IDBDatabase | null = null;
-  try {
-    db = await openKeyValueDB(dbName, storeName);
-    return await new Promise<T | null>((resolve, reject) => {
-      const tx = db!.transaction(storeName, 'readonly');
-      const req = tx.objectStore(storeName).get(key);
-      req.onsuccess = () => resolve((req.result as T | undefined) ?? null);
-      req.onerror = () => reject(req.error ?? new Error('IndexedDB read failed'));
-      tx.onabort = () => reject(tx.error ?? new Error('IndexedDB read aborted'));
-    });
-  } finally {
-    db?.close();
-  }
+  return withIdbTransaction(dbName, storeName, 'readonly', async (store) => {
+    const val = await idbReqToPromise<T | undefined>(store.get(key));
+    return val ?? null;
+  });
 }
 
 export async function idbDelete(
@@ -97,25 +124,9 @@ export async function idbDelete(
   storeName: string,
   key: string
 ): Promise<void> {
-  let db: IDBDatabase | null = null;
-  try {
-    db = await openKeyValueDB(dbName, storeName);
-    await new Promise<void>((resolve, reject) => {
-      const tx = db!.transaction(storeName, 'readwrite');
-      tx.objectStore(storeName).delete(key);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('IndexedDB delete failed'));
-      tx.onabort = () => reject(tx.error ?? new Error('IndexedDB delete aborted'));
-    });
-  } finally {
-    db?.close();
-  }
-}
-
-function envelopeTimestampMs(env: EncryptedEnvelope): number {
-  const rev = typeof env.revision === 'number' && Number.isFinite(env.revision) ? env.revision : 0;
-  const ts = env.updatedAt ? Date.parse(env.updatedAt) : 0;
-  return Number.isFinite(ts) ? ts + rev * 0.001 : rev;
+  await withIdbTransaction(dbName, storeName, 'readwrite', (store) => {
+    store.delete(key);
+  });
 }
 
 function pickNewerEnvelope(
@@ -124,10 +135,7 @@ function pickNewerEnvelope(
 ): EncryptedEnvelope | null {
   if (!a) return b;
   if (!b) return a;
-  if ((a.revision ?? 0) !== (b.revision ?? 0)) {
-    return (a.revision ?? 0) >= (b.revision ?? 0) ? a : b;
-  }
-  return envelopeTimestampMs(a) >= envelopeTimestampMs(b) ? a : b;
+  return compareEnvelopes(a, b) >= 0 ? a : b;
 }
 
 export function appendToEnvelopeHistory(
@@ -153,15 +161,22 @@ export function appendToEnvelopeHistory(
   return out;
 }
 
-export async function loadBackupEnvelopesFromCache(): Promise<EncryptedEnvelope[]> {
+function loadVaultEnvelopeFromLocalStorage(): EncryptedEnvelope | null {
   try {
-    const raw = await idbGet<unknown>(VAULT_IDB_NAME, VAULT_IDB_STORE, VAULT_IDB_HISTORY_KEY);
-    if (Array.isArray(raw)) {
-      return raw.filter((item): item is EncryptedEnvelope => isValidEncryptedEnvelope(item));
+    const raw = localStorage.getItem(STORAGE_KEY_VAULT);
+    if (raw) {
+      const parsed: unknown = JSON.parse(raw);
+      if (isValidEncryptedEnvelope(parsed)) {
+        return parsed;
+      }
     }
   } catch {
-    // Fallback below
+    // Ignore corrupt localStorage cache
   }
+  return null;
+}
+
+function loadBackupEnvelopesFromLocalStorage(): EncryptedEnvelope[] {
   try {
     const raw = localStorage.getItem(STORAGE_KEY_VAULT_HISTORY);
     if (raw) {
@@ -176,18 +191,60 @@ export async function loadBackupEnvelopesFromCache(): Promise<EncryptedEnvelope[
   return [];
 }
 
+async function readVaultAndHistoryFromIdb(): Promise<{
+  envelope: EncryptedEnvelope | null;
+  history: EncryptedEnvelope[];
+}> {
+  return withIdbTransaction(VAULT_IDB_NAME, VAULT_IDB_STORE, 'readonly', async (store) => {
+    const [rawEnv, rawHistory] = await Promise.all([
+      idbReqToPromise<unknown>(store.get(VAULT_IDB_KEY)),
+      idbReqToPromise<unknown>(store.get(VAULT_IDB_HISTORY_KEY)),
+    ]);
+    return {
+      envelope: isValidEncryptedEnvelope(rawEnv) ? rawEnv : null,
+      history: Array.isArray(rawHistory)
+        ? rawHistory.filter((item): item is EncryptedEnvelope => isValidEncryptedEnvelope(item))
+        : [],
+    };
+  });
+}
+
+export async function loadBackupEnvelopesFromCache(): Promise<EncryptedEnvelope[]> {
+  try {
+    const raw = await idbGet<unknown>(VAULT_IDB_NAME, VAULT_IDB_STORE, VAULT_IDB_HISTORY_KEY);
+    if (Array.isArray(raw)) {
+      return raw.filter((item): item is EncryptedEnvelope => isValidEncryptedEnvelope(item));
+    }
+  } catch {
+    // Fallback below
+  }
+  return loadBackupEnvelopesFromLocalStorage();
+}
+
 export async function saveVaultEnvelopeToCache(envelope: EncryptedEnvelope): Promise<void> {
-  const previous = await loadVaultEnvelopeFromCache().catch(() => null);
-  const existingHistory = previous ? await loadBackupEnvelopesFromCache().catch(() => []) : [];
+  const idbSnapshot = await readVaultAndHistoryFromIdb().catch(() => null);
+  const lsEnvelope = loadVaultEnvelopeFromLocalStorage();
+  const previous = pickNewerEnvelope(idbSnapshot?.envelope ?? null, lsEnvelope);
+  const existingHistory = previous
+    ? idbSnapshot && idbSnapshot.history.length > 0
+      ? idbSnapshot.history
+      : loadBackupEnvelopesFromLocalStorage()
+    : [];
   const nextHistory = appendToEnvelopeHistory(existingHistory, previous, envelope);
 
   let idbErr: unknown = null;
   try {
-    await idbPut(VAULT_IDB_NAME, VAULT_IDB_STORE, VAULT_IDB_KEY, envelope);
-    if (nextHistory.length > 0) {
-      await idbPut(VAULT_IDB_NAME, VAULT_IDB_STORE, VAULT_IDB_HISTORY_KEY, nextHistory).catch(
-        () => {}
-      );
+    try {
+      await withIdbTransaction(VAULT_IDB_NAME, VAULT_IDB_STORE, 'readwrite', (store) => {
+        store.put(envelope, VAULT_IDB_KEY);
+        if (nextHistory.length > 0) {
+          store.put(nextHistory, VAULT_IDB_HISTORY_KEY);
+        }
+      });
+    } catch (combinedErr) {
+      if (nextHistory.length === 0) throw combinedErr;
+      // Backup ring must never block primary envelope save if quota/serialization fails
+      await idbPut(VAULT_IDB_NAME, VAULT_IDB_STORE, VAULT_IDB_KEY, envelope);
     }
     // Keep a single authoritative cache: clear any legacy localStorage copy once IDB write succeeds.
     try {
@@ -231,18 +288,7 @@ export async function loadVaultEnvelopeFromCache(): Promise<EncryptedEnvelope | 
     // Fallback to localStorage below
   }
 
-  let fromLs: EncryptedEnvelope | null = null;
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_VAULT);
-    if (raw) {
-      const parsed: unknown = JSON.parse(raw);
-      if (isValidEncryptedEnvelope(parsed)) {
-        fromLs = parsed;
-      }
-    }
-  } catch {
-    // Ignore corrupt localStorage cache
-  }
+  const fromLs = loadVaultEnvelopeFromLocalStorage();
 
   // If both exist from an older dual-cache version, always choose the newer one
   return pickNewerEnvelope(fromIdb, fromLs);

@@ -2,19 +2,19 @@
  * Declarative context menu builders for Spatial Board canvas and selected items.
  */
 
+import type { BoardActiveTool } from './ink-toolbar';
+import type { BoardItemCommands } from './ops';
 import type { ContextMenuEntry } from '../ui/context-menu';
 import type {
   Board,
-  BoardGridStyle,
   BoardItem,
   BoardStrokeItem,
-  BoardTextAlign,
   BoardTextItem,
-  NoteColor,
 } from '../types';
+import { normalizeSafeHttpUrl } from '../utils';
 
 export interface CanvasContextMenuActions {
-  activeTool: string;
+  activeTool: BoardActiveTool;
   snapToGrid: boolean;
   gridStyleLabel: string;
   setSelectTool: () => void;
@@ -29,34 +29,14 @@ export interface CanvasContextMenuActions {
   cyclePaperStyle: () => void;
 }
 
-export interface ItemContextMenuActions {
+export interface ItemContextMenuActions extends BoardItemCommands {
   editText: (itemId: string) => void;
   openLightbox: (src: string) => void;
   renameLink: (itemId: string) => void;
   copyUrl: (url: string) => void;
-  toggleBold: () => void;
-  toggleItalic: () => void;
-  setTextAlign: (align: BoardTextAlign) => void;
-  adjustStrokeWidth: (delta: number) => void;
   cut: () => void;
   copy: () => void;
-  duplicate: () => void;
-  setColor: (color: NoteColor) => void;
-  bringToFront: () => void;
-  sendToBack: () => void;
-  rotateBy: (deg: number) => void;
-  resetRotation: () => void;
-  align: (axis: 'left' | 'centerX' | 'right' | 'top' | 'centerY') => void;
-  deleteSelected: () => void;
 }
-
-export const GRID_STYLES: readonly BoardGridStyle[] = ['dots', 'grid', 'ruled', 'blank'];
-export const GRID_STYLE_LABELS: Record<BoardGridStyle, string> = {
-  dots: 'Dots',
-  grid: 'Grid',
-  ruled: 'Ruled',
-  blank: 'Blank',
-};
 
 export function buildCanvasContextMenuEntries(
   board: Board,
@@ -177,7 +157,10 @@ export function buildItemContextMenuEntries(
         id: 'open-link',
         label: 'Open Link in New Tab',
         onSelect: () => {
-          window.open(single.url, '_blank', 'noopener,noreferrer');
+          const safeUrl = normalizeSafeHttpUrl(single.url);
+          if (safeUrl) {
+            window.open(safeUrl, '_blank', 'noopener,noreferrer');
+          }
         },
       },
       {

@@ -6,6 +6,8 @@
  * overwrite each other.
  */
 
+import { createAsyncQueue } from '../utils';
+
 export interface TabVaultUpdateNotice {
   fingerprint: string;
   revision: number;
@@ -32,18 +34,11 @@ function generateTabId(): string {
 }
 
 export function createNoopTabCoordinator(): VaultTabCoordinator {
-  let chain: Promise<unknown> = Promise.resolve();
+  const runQueued = createAsyncQueue();
   const tabId = generateTabId();
   return {
     tabId,
-    withExclusiveLock: async <T>(fn: () => Promise<T>): Promise<T> => {
-      const run = chain.then(fn, fn);
-      chain = run.then(
-        () => undefined,
-        () => undefined
-      );
-      return run;
-    },
+    withExclusiveLock: <T>(fn: () => Promise<T>): Promise<T> => runQueued(fn),
     notifyVaultUpdated: () => {},
     onRemoteTabUpdated: () => () => {},
   };
@@ -51,30 +46,44 @@ export function createNoopTabCoordinator(): VaultTabCoordinator {
 
 export function createBrowserTabCoordinator(): VaultTabCoordinator {
   const tabId = generateTabId();
-  let inProcessChain: Promise<unknown> = Promise.resolve();
+  const runLocally = createAsyncQueue();
   const listeners = new Set<(notice: TabVaultUpdateNotice) => void>();
+
+  const recentNoticeKeys: string[] = [];
+  const recentNoticeSet = new Set<string>();
+  const dispatchRawNotice = (raw: unknown): void => {
+    const data = raw as Partial<TabVaultUpdateNotice> | null;
+    if (
+      !data ||
+      typeof data.fingerprint !== 'string' ||
+      typeof data.sourceTabId !== 'string' ||
+      data.sourceTabId === tabId
+    ) {
+      return;
+    }
+    const notice: TabVaultUpdateNotice = {
+      fingerprint: data.fingerprint,
+      revision: typeof data.revision === 'number' ? data.revision : 0,
+      sourceTabId: data.sourceTabId,
+      at: typeof data.at === 'number' ? data.at : Date.now(),
+    };
+    const key = `${notice.sourceTabId}|${notice.fingerprint}|${notice.revision}|${notice.at}`;
+    if (recentNoticeSet.has(key)) return;
+    recentNoticeSet.add(key);
+    recentNoticeKeys.push(key);
+    if (recentNoticeKeys.length > 16) {
+      const oldest = recentNoticeKeys.shift();
+      if (oldest !== undefined) recentNoticeSet.delete(oldest);
+    }
+    for (const cb of listeners) cb(notice);
+  };
 
   let channel: BroadcastChannel | null = null;
   if (typeof BroadcastChannel !== 'undefined') {
     try {
       channel = new BroadcastChannel(CHANNEL_NAME);
       channel.onmessage = (event: MessageEvent) => {
-        const data = event.data as Partial<TabVaultUpdateNotice> | null;
-        if (
-          !data ||
-          typeof data.fingerprint !== 'string' ||
-          typeof data.sourceTabId !== 'string' ||
-          data.sourceTabId === tabId
-        ) {
-          return;
-        }
-        const notice: TabVaultUpdateNotice = {
-          fingerprint: data.fingerprint,
-          revision: typeof data.revision === 'number' ? data.revision : 0,
-          sourceTabId: data.sourceTabId,
-          at: typeof data.at === 'number' ? data.at : Date.now(),
-        };
-        for (const cb of listeners) cb(notice);
+        dispatchRawNotice(event.data);
       };
     } catch {
       channel = null;
@@ -85,22 +94,7 @@ export function createBrowserTabCoordinator(): VaultTabCoordinator {
     window.addEventListener('storage', (e: StorageEvent) => {
       if (e.key !== STORAGE_PING_KEY || !e.newValue) return;
       try {
-        const data = JSON.parse(e.newValue) as Partial<TabVaultUpdateNotice>;
-        if (
-          !data ||
-          typeof data.fingerprint !== 'string' ||
-          typeof data.sourceTabId !== 'string' ||
-          data.sourceTabId === tabId
-        ) {
-          return;
-        }
-        const notice: TabVaultUpdateNotice = {
-          fingerprint: data.fingerprint,
-          revision: typeof data.revision === 'number' ? data.revision : 0,
-          sourceTabId: data.sourceTabId,
-          at: typeof data.at === 'number' ? data.at : Date.now(),
-        };
-        for (const cb of listeners) cb(notice);
+        dispatchRawNotice(JSON.parse(e.newValue));
       } catch {
         // ignore malformed storage event
       }
@@ -108,19 +102,10 @@ export function createBrowserTabCoordinator(): VaultTabCoordinator {
   }
 
   const withExclusiveLock = async <T>(fn: () => Promise<T>): Promise<T> => {
-    const runLocally = async (): Promise<T> => {
-      const next = inProcessChain.then(fn, fn);
-      inProcessChain = next.then(
-        () => undefined,
-        () => undefined
-      );
-      return next;
-    };
-
     if (typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.request === 'function') {
-      return navigator.locks.request(LOCK_NAME, { mode: 'exclusive' }, () => runLocally());
+      return navigator.locks.request(LOCK_NAME, { mode: 'exclusive' }, () => runLocally(fn));
     }
-    return runLocally();
+    return runLocally(fn);
   };
 
   const notifyVaultUpdated = (fingerprint: string, revision: number): void => {
@@ -130,17 +115,21 @@ export function createBrowserTabCoordinator(): VaultTabCoordinator {
       sourceTabId: tabId,
       at: Date.now(),
     };
+    let sentViaChannel = false;
     if (channel) {
       try {
         channel.postMessage(notice);
+        sentViaChannel = true;
       } catch {
         // ignore closed channel
       }
     }
-    try {
-      localStorage.setItem(STORAGE_PING_KEY, JSON.stringify(notice));
-    } catch {
-      // ignore storage failure
+    if (!sentViaChannel) {
+      try {
+        localStorage.setItem(STORAGE_PING_KEY, JSON.stringify(notice));
+      } catch {
+        // ignore storage failure
+      }
     }
   };
 

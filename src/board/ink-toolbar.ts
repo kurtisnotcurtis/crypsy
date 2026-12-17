@@ -4,7 +4,8 @@
  * touch-draw mode, ink preset customization popover, and swatch pickers.
  */
 
-import { AUTO_INK_TOKEN, INK_SWATCHES } from './ink';
+import { AUTO_INK_TOKEN } from './ink';
+import { renderInkSwatchButtonsHtml } from './render';
 import type { BoardInkTool } from '../types';
 import { byId } from '../utils';
 
@@ -43,17 +44,6 @@ interface InkToolbarElements {
   inkColorSwatches: HTMLElement;
 }
 
-export function renderInkSwatchButtonsHtml(includeAuto: boolean): string {
-  return INK_SWATCHES.filter((s) => includeAuto || s.color !== AUTO_INK_TOKEN)
-    .map(
-      (s) =>
-        `<button type="button" class="ink-swatch-btn" data-ink-color="${s.color}" title="${s.label}" aria-label="${s.label}"${
-          s.color === AUTO_INK_TOKEN ? '' : ` style="background:${s.color};"`
-        }></button>`
-    )
-    .join('');
-}
-
 export class BoardInkToolbar {
   private readonly host: BoardInkToolbarHost;
   private readonly els: InkToolbarElements;
@@ -89,7 +79,7 @@ export class BoardInkToolbar {
       inkColorSwatches: byId('boardInkColorSwatches'),
     };
 
-    this.els.inkColorSwatches.innerHTML = renderInkSwatchButtonsHtml(true);
+    this.els.inkColorSwatches.innerHTML = renderInkSwatchButtonsHtml();
     this.updateUi();
     this.bindEvents();
   }
@@ -189,6 +179,17 @@ export class BoardInkToolbar {
     this.els.inkPopover.classList.remove('hidden');
   }
 
+  private setEditingPresetWidth(val: number): void {
+    const preset = this.presets[this.editingInkSlot];
+    if (!preset || !Number.isFinite(val)) return;
+    preset.width = val;
+    this.els.inkWidthRange.value = String(val);
+    this.els.inkWidthLabel.textContent = `${val}px`;
+    this.els.inkWidthQuick.querySelectorAll<HTMLElement>('[data-ink-quick-w]').forEach((b) => {
+      b.classList.toggle('active', parseFloat(b.getAttribute('data-ink-quick-w') || '') === val);
+    });
+  }
+
   private bindEvents(): void {
     this.els.drawRack.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -238,31 +239,13 @@ export class BoardInkToolbar {
     });
 
     this.els.inkWidthRange.addEventListener('input', () => {
-      const preset = this.presets[this.editingInkSlot];
-      if (!preset) return;
-      const val = parseFloat(this.els.inkWidthRange.value);
-      if (Number.isFinite(val)) {
-        preset.width = val;
-        this.els.inkWidthLabel.textContent = `${val}px`;
-        this.els.inkWidthQuick.querySelectorAll<HTMLElement>('[data-ink-quick-w]').forEach((b) => {
-          b.classList.toggle('active', parseFloat(b.getAttribute('data-ink-quick-w') || '') === val);
-        });
-      }
+      this.setEditingPresetWidth(parseFloat(this.els.inkWidthRange.value));
     });
 
     this.els.inkWidthQuick.addEventListener('click', (e) => {
       const btn = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-ink-quick-w]');
-      const preset = this.presets[this.editingInkSlot];
-      if (!btn || !preset) return;
-      const val = parseFloat(btn.getAttribute('data-ink-quick-w') || '');
-      if (Number.isFinite(val)) {
-        preset.width = val;
-        this.els.inkWidthRange.value = String(val);
-        this.els.inkWidthLabel.textContent = `${val}px`;
-        this.els.inkWidthQuick.querySelectorAll<HTMLElement>('[data-ink-quick-w]').forEach((b) => {
-          b.classList.toggle('active', b === btn);
-        });
-      }
+      if (!btn) return;
+      this.setEditingPresetWidth(parseFloat(btn.getAttribute('data-ink-quick-w') || ''));
     });
 
     this.els.inkColorSwatches.addEventListener('click', (e) => {

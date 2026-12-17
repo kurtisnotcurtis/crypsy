@@ -1,99 +1,67 @@
 /**
- * Crypsy Cloud Folder Sync & Provisioning Engine
+ * Crypsy Cloud Folder Sync & Provisioning Coordinator
  *
- * Uses the Browser File System Access API + IndexedDB handle persistence
- * to read/write the encrypted `vault.crypsy.json` directly inside a user's
- * synced Google Drive, OneDrive, Dropbox, or iCloud Drive folder.
- * Also supports provisioning a self-contained portable `Crypsy-Portable.html`
- * and `README-CRYPSY.txt` into the selected cloud directory.
+ * Coordinates Browser File System Access API + IndexedDB handle persistence,
+ * native Capacitor storage, optimistic concurrency checks, and background polling.
  */
 
-import { Capacitor } from '@capacitor/core';
-import { Directory, Encoding, Filesystem } from '@capacitor/filesystem';
-import { Share } from '@capacitor/share';
 import type {
   CloudConnectionStatus,
   CloudFileStamp,
-  CloudLocationInfo,
-  CloudProviderConfig,
   CloudProviderId,
   CloudProviderMeta,
   CloudReadResult,
   CloudWriteResult,
   EncryptedEnvelope,
-  OsPlatform,
   RestoreConnectionResult,
 } from '../types';
 import { idbDelete, idbGet, idbPut } from './cache';
-import { envelopeFingerprint, isValidEncryptedEnvelope } from './crypto';
+import {
+  PROVIDERS,
+  detectOS,
+  detectRunningCloudLocation,
+  getProviderPathHint,
+} from './cloud-providers';
+import { envelopeFingerprint } from './crypto';
+import {
+  VAULT_FILENAME,
+  getNativePlatform,
+  getNativeProviderMeta,
+  isFileNotFoundError,
+  isNativeApp,
+  isPermissionDeniedError,
+  parseCloudEnvelopeText,
+  pickBestNativeVaultCandidate,
+  readNativeVault,
+  shareVaultWithNativeSheet,
+  writeNativeVaultText,
+} from './native-storage';
+import {
+  PORTABLE_HTML_FILENAME,
+  buildSelfContainedHtmlInBrowser,
+  captureCleanPortableTemplate,
+  writeCloudFolderAssets,
+} from './portable-packager';
+
+export {
+  PORTABLE_HTML_FILENAME,
+  PROVIDERS,
+  VAULT_FILENAME,
+  buildSelfContainedHtmlInBrowser,
+  captureCleanPortableTemplate,
+  detectOS,
+  detectRunningCloudLocation,
+  getNativePlatform,
+  getProviderPathHint,
+  isNativeApp,
+  pickBestNativeVaultCandidate,
+  shareVaultWithNativeSheet,
+};
 
 const IDB_NAME = 'crypsy_cloud_sync_db_v1';
 const IDB_STORE = 'handles';
 const HANDLE_KEY = 'active_cloud_dir_handle';
 const META_STORAGE_KEY = 'crypsy_cloud_provider_meta_v1';
-
-export const VAULT_FILENAME = 'vault.crypsy.json';
-const README_FILENAME = 'README-CRYPSY.txt';
-export const PORTABLE_HTML_FILENAME = 'Crypsy-Portable.html';
-const NATIVE_VAULT_PATH = `Crypsy/${VAULT_FILENAME}`;
-
-export const PROVIDERS: Record<CloudProviderId, CloudProviderConfig> = {
-  gdrive: {
-    id: 'gdrive',
-    name: 'Google Drive',
-    tagline: 'Sync via Google Drive for Desktop',
-    paths: {
-      windows: 'G:\\My Drive\\Crypsy   or   %UserProfile%\\Google Drive\\Crypsy',
-      mac: '~/Library/CloudStorage/GoogleDrive/My Drive/Crypsy',
-      linux: '~/GoogleDrive/Crypsy',
-    },
-    folderHint: 'Select your "My Drive" folder (or a "Crypsy" folder inside it)',
-  },
-  onedrive: {
-    id: 'onedrive',
-    name: 'Microsoft OneDrive',
-    tagline: 'Sync via Windows / macOS OneDrive Client',
-    paths: {
-      windows: '%UserProfile%\\OneDrive\\Crypsy',
-      mac: '~/Library/CloudStorage/OneDrive-Personal/Crypsy',
-      linux: '~/OneDrive/Crypsy',
-    },
-    folderHint: 'Select your "OneDrive" folder (or a "Crypsy" folder inside it)',
-  },
-  dropbox: {
-    id: 'dropbox',
-    name: 'Dropbox',
-    tagline: 'Sync via Dropbox Desktop Client',
-    paths: {
-      windows: '%UserProfile%\\Dropbox\\Crypsy',
-      mac: '~/Library/CloudStorage/Dropbox/Crypsy',
-      linux: '~/Dropbox/Crypsy',
-    },
-    folderHint: 'Select your "Dropbox" folder (or a "Crypsy" folder inside it)',
-  },
-  icloud: {
-    id: 'icloud',
-    name: 'iCloud Drive',
-    tagline: 'Sync via Apple iCloud Drive',
-    paths: {
-      windows: '%UserProfile%\\iCloudDrive\\Crypsy',
-      mac: '~/Library/Mobile Documents/com~apple~CloudDocs/Crypsy',
-      linux: '~/iCloud/Crypsy',
-    },
-    folderHint: 'Select your "iCloud Drive" folder (or a "Crypsy" folder inside it)',
-  },
-  custom: {
-    id: 'custom',
-    name: 'Nextcloud / Syncthing / Custom',
-    tagline: 'Any local synced folder or USB drive',
-    paths: {
-      windows: 'C:\\Users\\You\\Sync\\Crypsy',
-      mac: '~/Sync/Crypsy',
-      linux: '~/Sync/Crypsy',
-    },
-    folderHint: 'Select any folder synced by your preferred tool',
-  },
-};
 
 export type ExternalVaultUpdateCallback = (
   envelope: EncryptedEnvelope,
@@ -108,273 +76,9 @@ let lastPolledFileMeta: { lastModified: number; size: number } | null = null;
 let pollInFlight = false;
 let pollIntervalId: ReturnType<typeof setInterval> | null = null;
 let onExternalVaultUpdateCallback: ExternalVaultUpdateCallback | null = null;
-let cleanPortableTemplateHtml: string | null = null;
-
-/**
- * Captures the initial pristine standalone portable HTML before any user data is rendered.
- * Must be called once on startup before `initVault()`.
- */
-export function captureCleanPortableTemplate(): void {
-  if (typeof document === 'undefined') return;
-  const hasExternalCss = Boolean(document.querySelector('link[rel="stylesheet"][href="styles.css"]'));
-  const hasExternalJs = Boolean(document.querySelector('script[src="dist/app.bundle.js"]'));
-  const hasInlineCss = Array.from(document.querySelectorAll('style')).some(
-    (s) => (s.textContent?.length ?? 0) > 500
-  );
-  if (!hasExternalCss && !hasExternalJs && hasInlineCss) {
-    cleanPortableTemplateHtml = '<!DOCTYPE html>\n' + document.documentElement.outerHTML;
-  }
-}
 
 export function isFileSystemAccessSupported(): boolean {
   return typeof window !== 'undefined' && 'showDirectoryPicker' in window;
-}
-
-export function isNativeApp(): boolean {
-  return Capacitor.isNativePlatform();
-}
-
-export function getNativePlatform(): string {
-  return Capacitor.getPlatform();
-}
-
-function getNativeProviderMeta(): CloudProviderMeta {
-  const existing = getSavedProviderMeta();
-  const platform = getNativePlatform();
-  return {
-    providerId: 'custom',
-    providerName: platform === 'ios' ? 'Files App' : 'Device Docs',
-    folderName: 'Crypsy',
-    parentFolderName: 'Documents',
-    linkedAt: existing?.linkedAt ?? new Date().toISOString(),
-    lastSyncedAt: existing?.lastSyncedAt ?? null,
-  };
-}
-
-function isFileNotFoundError(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const e = err as { name?: string; message?: string; code?: string };
-  if (e.name === 'NotFoundError' || e.code === 'ENOENT') return true;
-  if (typeof e.message === 'string' && /not exist|not found|no such file/i.test(e.message)) {
-    return true;
-  }
-  return false;
-}
-
-function isPermissionDeniedError(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const e = err as { name?: string };
-  return e.name === 'NotAllowedError' || e.name === 'SecurityError';
-}
-
-export function pickBestNativeVaultCandidate(
-  candidates: Array<{ envelope: EncryptedEnvelope; stamp: CloudFileStamp }>
-): { envelope: EncryptedEnvelope; stamp: CloudFileStamp } | null {
-  if (candidates.length === 0) return null;
-  let best = candidates[0]!;
-  for (let i = 1; i < candidates.length; i++) {
-    const next = candidates[i]!;
-    const bestRev = best.envelope.revision ?? 0;
-    const nextRev = next.envelope.revision ?? 0;
-    if (nextRev > bestRev) {
-      best = next;
-    } else if (nextRev === bestRev) {
-      const bestTs = best.envelope.updatedAt ? Date.parse(best.envelope.updatedAt) : 0;
-      const nextTs = next.envelope.updatedAt ? Date.parse(next.envelope.updatedAt) : 0;
-      if (Number.isFinite(nextTs) && (!Number.isFinite(bestTs) || nextTs > bestTs)) {
-        best = next;
-      }
-    }
-  }
-  return best;
-}
-
-async function readNativeVault(): Promise<CloudReadResult> {
-  const validCandidates: Array<{ envelope: EncryptedEnvelope; stamp: CloudFileStamp }> = [];
-  let sawCorrupt: string | null = null;
-  let sawError: string | null = null;
-
-  // Inspect BOTH Directory.Documents and Directory.Data so a fallback write to Data
-  // is never shadowed by an older stale vault remaining in Documents.
-  for (const directory of [Directory.Documents, Directory.Data]) {
-    try {
-      const res = await Filesystem.readFile({
-        path: NATIVE_VAULT_PATH,
-        directory,
-        encoding: Encoding.UTF8,
-      });
-      if (typeof res.data !== 'string' || !res.data.trim()) {
-        sawCorrupt = sawCorrupt ?? `${VAULT_FILENAME} is empty or unreadable.`;
-        continue;
-      }
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(res.data);
-      } catch {
-        sawCorrupt =
-          sawCorrupt ?? `${VAULT_FILENAME} contains invalid JSON and will not be overwritten.`;
-        continue;
-      }
-      if (!isValidEncryptedEnvelope(parsed)) {
-        sawCorrupt =
-          sawCorrupt ?? `${VAULT_FILENAME} is missing valid encrypted envelope fields.`;
-        continue;
-      }
-      let mtime = Date.now();
-      try {
-        const stat = await Filesystem.stat({ path: NATIVE_VAULT_PATH, directory });
-        if (typeof stat.mtime === 'number' && Number.isFinite(stat.mtime)) {
-          mtime = stat.mtime;
-        }
-      } catch {
-        // stat optional on some devices
-      }
-      const stamp: CloudFileStamp = {
-        lastModified: mtime,
-        size: res.data.length,
-        fingerprint: envelopeFingerprint(parsed),
-      };
-      validCandidates.push({ envelope: parsed, stamp });
-    } catch (err) {
-      if (!isFileNotFoundError(err)) {
-        sawError = err instanceof Error ? err.message : String(err);
-      }
-    }
-  }
-
-  const best = pickBestNativeVaultCandidate(validCandidates);
-  if (best) {
-    return { status: 'ok', envelope: best.envelope, stamp: best.stamp };
-  }
-  if (sawCorrupt) {
-    return { status: 'corrupt', message: sawCorrupt };
-  }
-  if (sawError) {
-    return { status: 'error', message: sawError };
-  }
-  return { status: 'not_found' };
-}
-
-async function writeNativeVaultText(content: string): Promise<boolean> {
-  for (const directory of [Directory.Documents, Directory.Data]) {
-    try {
-      await Filesystem.writeFile({
-        path: NATIVE_VAULT_PATH,
-        data: content,
-        directory,
-        encoding: Encoding.UTF8,
-        recursive: true,
-      });
-      return true;
-    } catch {
-      // Fall through to app-private Directory.Data if shared Documents is restricted
-    }
-  }
-  return false;
-}
-
-/**
- * Shares an encrypted vault envelope via the native iOS/Android OS share sheet
- * and cleans up the temporary exported cache file afterward.
- */
-export async function shareVaultWithNativeSheet(
-  envelope: EncryptedEnvelope,
-  filename: string
-): Promise<boolean> {
-  if (!isNativeApp()) return false;
-  const content = JSON.stringify(envelope, null, 2);
-  await Filesystem.writeFile({
-    path: filename,
-    data: content,
-    directory: Directory.Cache,
-    encoding: Encoding.UTF8,
-    recursive: true,
-  });
-  try {
-    const { uri } = await Filesystem.getUri({
-      path: filename,
-      directory: Directory.Cache,
-    });
-    await Share.share({
-      title: 'Crypsy Encrypted Vault',
-      files: [uri],
-    });
-  } finally {
-    await Filesystem.deleteFile({
-      path: filename,
-      directory: Directory.Cache,
-    }).catch(() => {});
-  }
-  return true;
-}
-
-export function detectOS(): OsPlatform {
-  const ua = navigator.userAgent.toLowerCase();
-  const platform = (navigator.platform || '').toLowerCase();
-  if (ua.includes('win') || platform.includes('win')) return 'windows';
-  if (ua.includes('mac') || platform.includes('mac')) return 'mac';
-  return 'linux';
-}
-
-export function getProviderPathHint(providerId: CloudProviderId): string {
-  const os = detectOS();
-  const provider = PROVIDERS[providerId] ?? PROVIDERS.custom;
-  return provider.paths[os] ?? provider.paths.windows;
-}
-
-/**
- * Detects if Crypsy is currently opened from a local file:// path inside
- * a known synced cloud storage folder (OneDrive, Google Drive, Dropbox, iCloud, etc.).
- */
-export function detectRunningCloudLocation(): CloudLocationInfo | null {
-  if (typeof window === 'undefined' || window.location.protocol !== 'file:') {
-    return null;
-  }
-
-  let decodedPath = '';
-  try {
-    decodedPath = decodeURIComponent(window.location.pathname || '');
-  } catch {
-    decodedPath = window.location.pathname || '';
-  }
-
-  const normalized = decodedPath.replace(/\\/g, '/');
-  const lower = normalized.toLowerCase();
-
-  const rules: Array<{ id: CloudProviderId; name: string; patterns: string[] }> = [
-    { id: 'onedrive', name: 'OneDrive', patterns: ['/onedrive'] },
-    { id: 'gdrive', name: 'Google Drive', patterns: ['/my drive/', '/google drive/', '/googledrive'] },
-    { id: 'dropbox', name: 'Dropbox', patterns: ['/dropbox/'] },
-    { id: 'icloud', name: 'iCloud Drive', patterns: ['/iclouddrive/', '/icloud drive/', '/com~apple~clouddocs/'] },
-    { id: 'custom', name: 'Nextcloud', patterns: ['/nextcloud/'] },
-    { id: 'custom', name: 'Syncthing', patterns: ['/syncthing/'] },
-    { id: 'custom', name: 'ownCloud', patterns: ['/owncloud/'] },
-    { id: 'custom', name: 'pCloud', patterns: ['/pcloud'] },
-    { id: 'custom', name: 'Box', patterns: ['/box/'] },
-  ];
-
-  const parts = normalized.split('/').filter(Boolean);
-  const folderName = parts.length >= 2 ? (parts[parts.length - 2] ?? '') : '';
-
-  for (const rule of rules) {
-    if (rule.patterns.some((p) => lower.includes(p))) {
-      return {
-        isPortableFile: true,
-        providerId: rule.id,
-        providerName: rule.name,
-        folderName,
-        filePath: normalized,
-      };
-    }
-  }
-
-  return {
-    isPortableFile: true,
-    providerId: null,
-    providerName: null,
-    folderName,
-    filePath: normalized,
-  };
 }
 
 export function getLastKnownFileModified(): number | null {
@@ -430,11 +134,19 @@ export function getSavedProviderMeta(): CloudProviderMeta | null {
 }
 
 function saveProviderMeta(meta: CloudProviderMeta): void {
-  localStorage.setItem(META_STORAGE_KEY, JSON.stringify(meta));
+  try {
+    localStorage.setItem(META_STORAGE_KEY, JSON.stringify(meta));
+  } catch {
+    // ignore storage errors
+  }
 }
 
 function clearProviderMeta(): void {
-  localStorage.removeItem(META_STORAGE_KEY);
+  try {
+    localStorage.removeItem(META_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
 }
 
 async function verifyPermission(
@@ -513,7 +225,7 @@ export async function pickCloudFolder(
  */
 export async function restoreSavedConnection(): Promise<RestoreConnectionResult> {
   if (isNativeApp()) {
-    const meta = getNativeProviderMeta();
+    const meta = getNativeProviderMeta(getSavedProviderMeta());
     saveProviderMeta(meta);
     hasGrantedPermission = true;
     startSyncPolling();
@@ -565,6 +277,11 @@ export async function unlinkCloudFolder(): Promise<void> {
   clearProviderMeta();
 }
 
+async function parseCloudFileObject(file: File): Promise<CloudReadResult> {
+  const text = await file.text();
+  return parseCloudEnvelopeText(text, { lastModified: file.lastModified, size: file.size });
+}
+
 async function readCloudFileRaw(handle: FileSystemDirectoryHandle): Promise<CloudReadResult> {
   let fileHandle: FileSystemFileHandle;
   try {
@@ -585,28 +302,7 @@ async function readCloudFileRaw(handle: FileSystemDirectoryHandle): Promise<Clou
 
   try {
     const file = await fileHandle.getFile();
-    const text = await file.text();
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      return {
-        status: 'corrupt',
-        message: `${VAULT_FILENAME} is unreadable (invalid JSON) and was left untouched.`,
-      };
-    }
-    if (!isValidEncryptedEnvelope(parsed)) {
-      return {
-        status: 'corrupt',
-        message: `${VAULT_FILENAME} is malformed (invalid encrypted envelope) and was left untouched.`,
-      };
-    }
-    const stamp: CloudFileStamp = {
-      lastModified: file.lastModified,
-      size: file.size,
-      fingerprint: envelopeFingerprint(parsed),
-    };
-    return { status: 'ok', envelope: parsed, stamp };
+    return await parseCloudFileObject(file);
   } catch (err) {
     if (isPermissionDeniedError(err)) {
       hasGrantedPermission = false;
@@ -627,15 +323,51 @@ export async function readVaultFromCloudFolder(): Promise<CloudReadResult> {
   if (isNativeApp()) {
     return readNativeVault();
   }
-  if (!activeDirHandle) {
+  const dirHandle = activeDirHandle;
+  if (!dirHandle) {
     return { status: 'unlinked' };
   }
-  const hasPerm = await verifyPermission(activeDirHandle, false);
+  const hasPerm = await verifyPermission(dirHandle, false);
   if (!hasPerm) {
     hasGrantedPermission = false;
     return { status: 'no_permission' };
   }
-  return readCloudFileRaw(activeDirHandle);
+  return readCloudFileRaw(dirHandle);
+}
+
+async function checkWritePrecondition(
+  readExisting: () => Promise<CloudReadResult>,
+  options: { expectedFingerprint?: string | null },
+  corruptLocationLabel: string
+): Promise<CloudWriteResult | null> {
+  const existing = await readExisting();
+  if (existing.status === 'no_permission') {
+    return { status: 'no_permission' };
+  }
+  if (existing.status === 'corrupt') {
+    return {
+      status: 'error',
+      message: `${VAULT_FILENAME} ${corruptLocationLabel} is unreadable; refusing to overwrite.`,
+    };
+  }
+  if (existing.status === 'error') {
+    return { status: 'error', message: existing.message };
+  }
+  if (existing.status === 'ok') {
+    const expectedFp =
+      options.expectedFingerprint !== undefined
+        ? options.expectedFingerprint
+        : lastAcceptedFileStamp?.fingerprint ?? null;
+    if (expectedFp === null || existing.stamp.fingerprint !== expectedFp) {
+      lastNotifiedFingerprint = existing.stamp.fingerprint;
+      return {
+        status: 'conflict',
+        remoteEnvelope: existing.envelope,
+        stamp: existing.stamp,
+      };
+    }
+  }
+  return null;
 }
 
 /**
@@ -651,30 +383,8 @@ export async function writeVaultToCloudFolder(
   if (isNativeApp()) {
     // Optimistic concurrency check on native storage too (e.g., iCloud/Files app external edits)
     if (!options.force) {
-      const existing = await readNativeVault();
-      if (existing.status === 'corrupt') {
-        return {
-          status: 'error',
-          message: `${VAULT_FILENAME} on device is unreadable; refusing to overwrite.`,
-        };
-      }
-      if (existing.status === 'error') {
-        return { status: 'error', message: existing.message };
-      }
-      if (existing.status === 'ok') {
-        const expectedFp =
-          options.expectedFingerprint !== undefined
-            ? options.expectedFingerprint
-            : lastAcceptedFileStamp?.fingerprint ?? null;
-        if (expectedFp === null || existing.stamp.fingerprint !== expectedFp) {
-          lastNotifiedFingerprint = existing.stamp.fingerprint;
-          return {
-            status: 'conflict',
-            remoteEnvelope: existing.envelope,
-            stamp: existing.stamp,
-          };
-        }
-      }
+      const blocked = await checkWritePrecondition(readNativeVault, options, 'on device');
+      if (blocked) return blocked;
     }
 
     const ok = await writeNativeVaultText(serialized);
@@ -687,16 +397,17 @@ export async function writeVaultToCloudFolder(
       fingerprint: envelopeFingerprint(envelope),
     };
     markRemoteStampAccepted(stamp);
-    const meta = getNativeProviderMeta();
+    const meta = getNativeProviderMeta(getSavedProviderMeta());
     meta.lastSyncedAt = new Date().toISOString();
     saveProviderMeta(meta);
     return { status: 'ok', stamp };
   }
 
-  if (!activeDirHandle) {
+  const dirHandle = activeDirHandle;
+  if (!dirHandle) {
     return { status: 'unlinked' };
   }
-  const hasPerm = await verifyPermission(activeDirHandle, true);
+  const hasPerm = await verifyPermission(dirHandle, true);
   if (!hasPerm) {
     hasGrantedPermission = false;
     return { status: 'no_permission' };
@@ -705,37 +416,16 @@ export async function writeVaultToCloudFolder(
 
   // Optimistic concurrency check: refuse to overwrite a modified or corrupt remote file
   if (!options.force) {
-    const existing = await readCloudFileRaw(activeDirHandle);
-    if (existing.status === 'no_permission') {
-      return { status: 'no_permission' };
-    }
-    if (existing.status === 'corrupt') {
-      return {
-        status: 'error',
-        message: `${VAULT_FILENAME} on disk is unreadable; refusing to overwrite.`,
-      };
-    }
-    if (existing.status === 'error') {
-      return { status: 'error', message: existing.message };
-    }
-    if (existing.status === 'ok') {
-      const expectedFp =
-        options.expectedFingerprint !== undefined
-          ? options.expectedFingerprint
-          : lastAcceptedFileStamp?.fingerprint ?? null;
-      if (expectedFp === null || existing.stamp.fingerprint !== expectedFp) {
-        lastNotifiedFingerprint = existing.stamp.fingerprint;
-        return {
-          status: 'conflict',
-          remoteEnvelope: existing.envelope,
-          stamp: existing.stamp,
-        };
-      }
-    }
+    const blocked = await checkWritePrecondition(
+      () => readCloudFileRaw(dirHandle),
+      options,
+      'on disk'
+    );
+    if (blocked) return blocked;
   }
 
   try {
-    const fileHandle = await activeDirHandle.getFileHandle(VAULT_FILENAME, {
+    const fileHandle = await dirHandle.getFileHandle(VAULT_FILENAME, {
       create: true,
     });
     const writable = await fileHandle.createWritable();
@@ -776,126 +466,7 @@ export async function provisionCloudFolderAssets(includePortableHtml = true): Pr
   if (!activeDirHandle || !hasGrantedPermission) {
     throw new Error('No cloud folder linked with write permission.');
   }
-
-  const readmeText = [
-    '===================================================================',
-    '  CRYPSY — TRANSPARENTLY ENCRYPTED CLOUD VAULT',
-    '===================================================================',
-    '',
-    'This folder is managed by Crypsy and synced via your cloud provider.',
-    '',
-    'FILES IN THIS FOLDER:',
-    `  1. ${VAULT_FILENAME}`,
-    '     Your encrypted notes & tags payload (Cipher: AES-256-GCM,',
-    '     Key Derivation: PBKDF2-SHA256, 600,000 iterations).',
-    '     Do NOT delete or manually edit this file.',
-    '',
-    `  2. ${PORTABLE_HTML_FILENAME} (optional)`,
-    '     Self-contained portable Crypsy web application.',
-    '     SECURITY NOTE: Client-side encryption protects vault confidentiality',
-    '     against cloud readers, not against an attacker who can modify files',
-    '     in this folder. On untrusted/shared folders, prefer opening a locally',
-    '     verified copy of Crypsy-Portable.html (checked against SHA256SUMS.txt',
-    '     from GitHub Releases) rather than executing an HTML file from the folder.',
-    '',
-    `Provisioned at: ${new Date().toISOString()}`,
-    '===================================================================',
-  ].join('\r\n');
-
-  const readmeHandle = await activeDirHandle.getFileHandle(README_FILENAME, {
-    create: true,
-  });
-  const readmeWritable = await readmeHandle.createWritable();
-  await readmeWritable.write(readmeText);
-  await readmeWritable.close();
-
-  if (includePortableHtml) {
-    const portableHtml = await buildSelfContainedHtmlInBrowser();
-    const htmlHandle = await activeDirHandle.getFileHandle(PORTABLE_HTML_FILENAME, {
-      create: true,
-    });
-    const htmlWritable = await htmlHandle.createWritable();
-    await htmlWritable.write(portableHtml);
-    await htmlWritable.close();
-  }
-
-  return true;
-}
-
-async function computeScriptSha256Csp(scriptBody: string): Promise<string> {
-  const bytes = new TextEncoder().encode(scriptBody);
-  const digest = await crypto.subtle.digest('SHA-256', bytes);
-  const arr = new Uint8Array(digest);
-  let binary = '';
-  for (const b of arr) binary += String.fromCharCode(b);
-  return `'sha256-${btoa(binary)}'`;
-}
-
-/**
- * Assembles a single self-contained HTML file right in the browser
- * so users can drop `Crypsy-Portable.html` into their cloud drive even without Node.js.
- */
-export async function buildSelfContainedHtmlInBrowser(): Promise<string> {
-  const linkRegex = /<link\s+rel="stylesheet"\s+href="styles\.css"\s*\/?>/i;
-  const scriptRegex = /<script\s+src="dist\/app\.bundle\.js"><\/script>/i;
-
-  // 1. Prefer the prebuilt portable file when served over HTTP/HTTPS (single source of truth)
-  try {
-    const portableRes = await fetch(PORTABLE_HTML_FILENAME).then((r) => (r.ok ? r.text() : ''));
-    if (
-      portableRes &&
-      !linkRegex.test(portableRes) &&
-      !scriptRegex.test(portableRes) &&
-      /<style>[\s\S]*<\/style>/i.test(portableRes)
-    ) {
-      return portableRes;
-    }
-  } catch {
-    // Expected on file:// where fetch() is blocked by CORS
-  }
-
-  // 2. Fallback: assemble from modular dev assets with SHA-256 CSP hash (no 'unsafe-inline' script)
-  try {
-    const [htmlRes, cssRes, bundleRes] = await Promise.all([
-      fetch(window.location.href).then((r) => (r.ok ? r.text() : '')),
-      fetch('styles.css').then((r) => (r.ok ? r.text() : '')),
-      fetch('dist/app.bundle.js').then((r) => (r.ok ? r.text() : '')),
-    ]);
-
-    if (cssRes && bundleRes) {
-      let baseHtml = htmlRes && linkRegex.test(htmlRes) && scriptRegex.test(htmlRes) ? htmlRes : '';
-      if (!baseHtml) {
-        for (const candidate of ['app.html', 'index.html']) {
-          const text = await fetch(candidate).then((r) => (r.ok ? r.text() : '')).catch(() => '');
-          if (text && linkRegex.test(text) && scriptRegex.test(text)) {
-            baseHtml = text;
-            break;
-          }
-        }
-      }
-      if (baseHtml) {
-        const inlineScriptBody = `\n${bundleRes}\n`;
-        const scriptHash = await computeScriptSha256Csp(inlineScriptBody);
-        return baseHtml
-          .replace(/<link\s+rel="manifest"\s+href="\.\/manifest\.webmanifest"\s*\/?>\s*\r?\n?/i, '')
-          .replace(/script-src\s+'self'/, `script-src ${scriptHash}`)
-          .replace(linkRegex, () => `<style>\n${cssRes}\n</` + 'style>')
-          .replace(scriptRegex, () => `<script>${inlineScriptBody}</` + 'script>');
-      }
-    }
-  } catch {
-    // Expected on file:// where fetch() is blocked by CORS
-  }
-
-  // 3. When running from an already self-contained Crypsy-Portable.html over file://,
-  // return the pristine startup template captured before any vault data was decrypted.
-  if (cleanPortableTemplateHtml) {
-    return cleanPortableTemplateHtml;
-  }
-
-  throw new Error(
-    'Cannot bundle Crypsy-Portable.html when index.html is opened directly via file:// (browser blocks reading styles.css). Open Crypsy-Portable.html directly, or copy Crypsy-Portable.html to your cloud folder.'
-  );
+  return writeCloudFolderAssets(activeDirHandle, VAULT_FILENAME, includePortableHtml);
 }
 
 /**
@@ -926,33 +497,37 @@ function startSyncPolling(): void {
         return;
       }
 
-      if (!activeDirHandle || !hasGrantedPermission) return;
-      const hasPerm = await verifyPermission(activeDirHandle, false);
+      const dirHandle = activeDirHandle;
+      if (!dirHandle || !hasGrantedPermission) return;
+      const hasPerm = await verifyPermission(dirHandle, false);
       if (!hasPerm) {
         hasGrantedPermission = false;
         return;
       }
 
       // Cheap metadata check before reading & parsing the entire vault file
+      let file: File;
       try {
-        const fileHandle = await activeDirHandle.getFileHandle(VAULT_FILENAME, { create: false });
-        const file = await fileHandle.getFile();
-        if (
-          lastPolledFileMeta &&
-          file.lastModified === lastPolledFileMeta.lastModified &&
-          file.size === lastPolledFileMeta.size
-        ) {
-          return;
-        }
+        const fileHandle = await dirHandle.getFileHandle(VAULT_FILENAME, { create: false });
+        file = await fileHandle.getFile();
       } catch (metaErr) {
         if (isFileNotFoundError(metaErr)) return;
         if (isPermissionDeniedError(metaErr)) {
           hasGrantedPermission = false;
           return;
         }
+        throw metaErr;
       }
 
-      const res = await readCloudFileRaw(activeDirHandle);
+      if (
+        lastPolledFileMeta &&
+        file.lastModified === lastPolledFileMeta.lastModified &&
+        file.size === lastPolledFileMeta.size
+      ) {
+        return;
+      }
+
+      const res = await parseCloudFileObject(file);
       if (res.status !== 'ok') return;
       lastPolledFileMeta = { lastModified: res.stamp.lastModified, size: res.stamp.size };
 
@@ -972,15 +547,20 @@ function startSyncPolling(): void {
   }, 3500);
 }
 
-function stopSyncPolling(): void {
+export function stopSyncPolling(): void {
   if (pollIntervalId) {
     clearInterval(pollIntervalId);
     pollIntervalId = null;
   }
 }
 
-export function onExternalUpdate(cb: ExternalVaultUpdateCallback): void {
+export function onExternalUpdate(cb: ExternalVaultUpdateCallback): () => void {
   onExternalVaultUpdateCallback = cb;
+  return () => {
+    if (onExternalVaultUpdateCallback === cb) {
+      onExternalVaultUpdateCallback = null;
+    }
+  };
 }
 
 export function getConnectionStatus(): CloudConnectionStatus {

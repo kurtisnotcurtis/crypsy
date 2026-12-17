@@ -24,7 +24,7 @@ import type {
   CloudProviderId,
   EncryptedEnvelope,
 } from '../types';
-import { byId } from '../utils';
+import { byId, downloadBlobFile } from '../utils';
 
 export interface CloudWizardHost {
   getSelectedProviderId: () => CloudProviderId;
@@ -271,13 +271,7 @@ export class CloudWizardController {
     this.els.downloadPortableBtn.addEventListener('click', async () => {
       try {
         const html = await buildSelfContainedHtmlInBrowser();
-        const blob = new Blob([html], { type: 'text/html' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = 'Crypsy-Portable.html';
-        a.click();
-        URL.revokeObjectURL(url);
+        downloadBlobFile(html, 'Crypsy-Portable.html', 'text/html');
       } catch (e) {
         alert(e instanceof Error ? e.message : 'Could not build Crypsy-Portable.html.');
       }

@@ -2,8 +2,13 @@
  * Lightweight note Markdown renderer, checkbox line toggler, and smart list continuation.
  */
 
-import { autoResizeTextarea, escapeHtml, highlightText, isSafeDataImageUrl } from './utils';
-import { normalizeSafeHttpUrl } from './vault/payload';
+import {
+  autoResizeTextarea,
+  escapeHtml,
+  highlightText,
+  isSafeDataImageUrl,
+  normalizeSafeHttpUrl,
+} from './utils';
 
 export type RenderInlineImageFn = (
   src: string,

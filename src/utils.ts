@@ -95,40 +95,53 @@ export function isEditableElement(el: Element | null): boolean {
   return el instanceof HTMLElement && el.isContentEditable;
 }
 
-export function getRotatedRectAabb(
-  x: number,
-  y: number,
-  w: number,
-  h: number,
-  rotation: number
-): { minX: number; minY: number; maxX: number; maxY: number } {
-  if (!rotation) {
-    return { minX: x, minY: y, maxX: x + w, maxY: y + h };
+export const MAX_SAFE_URL_LENGTH = 8_192;
+
+/**
+ * Validates and canonicalizes an HTTP(S) URL.
+ * Rejects control characters and non-HTTP(S) schemes, and returns `parsed.href`
+ * so malformed tricks like `https:\\host\x.png` or scheme tabs cannot bypass
+ * downstream Strict Media Privacy gates.
+ */
+export function normalizeSafeHttpUrl(
+  raw: unknown,
+  maxLen = MAX_SAFE_URL_LENGTH
+): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > maxLen) return null;
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    return parsed.href;
+  } catch {
+    return null;
   }
-  const cx = x + w / 2;
-  const cy = y + h / 2;
-  const rad = (rotation * Math.PI) / 180;
-  const cos = Math.cos(rad);
-  const sin = Math.sin(rad);
-  const corners = [
-    { lx: -w / 2, ly: -h / 2 },
-    { lx: w / 2, ly: -h / 2 },
-    { lx: -w / 2, ly: h / 2 },
-    { lx: w / 2, ly: h / 2 },
-  ];
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  for (const c of corners) {
-    const rx = cx + c.lx * cos - c.ly * sin;
-    const ry = cy + c.lx * sin + c.ly * cos;
-    minX = Math.min(minX, rx);
-    minY = Math.min(minY, ry);
-    maxX = Math.max(maxX, rx);
-    maxY = Math.max(maxY, ry);
-  }
-  return { minX, minY, maxX, maxY };
+}
+
+export function createAsyncQueue(): <T>(fn: () => Promise<T>) => Promise<T> {
+  let chain: Promise<unknown> = Promise.resolve();
+  return <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = chain.then(fn, fn);
+    chain = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  };
+}
+
+export function downloadBlobFile(content: BlobPart, filename: string, mimeType: string): void {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
 }
 
 export function isSafeDataImageUrl(url: string): boolean {
@@ -137,6 +150,13 @@ export function isSafeDataImageUrl(url: string): boolean {
   );
 }
 
+/**
+ * Conservatively identifies strings that look like external HTTP(S) URLs for
+ * Strict Media Privacy blocking. Both the `/^https?:/i` prefix check and the
+ * `new URL(trimmed)` fallback are intentional so malformed schemes (e.g.
+ * `https:\\evil.example`) and WHATWG tab/newline-obfuscated URLs (e.g.
+ * `ht\ttps://evil.example`) are blocked.
+ */
 export function isExternalHttpUrl(url: string): boolean {
   const trimmed = String(url).trim();
   if (!trimmed) return false;

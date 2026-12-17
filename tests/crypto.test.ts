@@ -5,6 +5,7 @@ import {
   CURRENT_ENVELOPE_VERSION,
   PBKDF2_ITERATIONS,
   VaultDecryptionError,
+  compareEnvelopes,
   createSessionKey,
   decryptPayload,
   decryptPayloadWithSessionKey,
@@ -15,6 +16,7 @@ import {
   verifySessionKeyPassphrase,
 } from '../src/vault/crypto';
 import type { EncryptedEnvelope, VaultPayload } from '../src/types';
+import { createAsyncQueue } from '../src/utils';
 
 async function createLegacyV1Envelope(
   payload: VaultPayload,
@@ -218,5 +220,45 @@ describe('crypto', () => {
       }),
       false
     );
+  });
+
+  it('compares envelopes by revision then updatedAt and serializes async queues cleanly', async () => {
+    const mkEnv = (revision: number, updatedAt: string): EncryptedEnvelope => ({
+      version: 2,
+      appVersion: '1.7.2',
+      cipher: 'AES-256-GCM',
+      kdf: 'PBKDF2-SHA256',
+      iterations: 600000,
+      salt: Buffer.alloc(16, 1).toString('base64'),
+      iv: Buffer.alloc(12, 2).toString('base64'),
+      ciphertext: Buffer.alloc(16, 3).toString('base64'),
+      updatedAt,
+      revision,
+    });
+
+    assert.ok(compareEnvelopes(mkEnv(3, '2026-01-01T00:00:00Z'), mkEnv(2, '2026-12-31T00:00:00Z')) > 0);
+    assert.ok(compareEnvelopes(mkEnv(2, '2026-06-01T00:00:00Z'), mkEnv(2, '2026-01-01T00:00:00Z')) > 0);
+    assert.equal(compareEnvelopes(mkEnv(2, 'invalid-date'), mkEnv(2, 'also-bad')), 0);
+
+    const runQueued = createAsyncQueue();
+    const order: string[] = [];
+    const p1 = runQueued(async () => {
+      await new Promise((r) => setTimeout(r, 15));
+      order.push('first');
+      return 1;
+    });
+    const p2 = runQueued(async () => {
+      order.push('second-fail');
+      throw new Error('boom');
+    });
+    const p3 = runQueued(async () => {
+      order.push('third');
+      return 3;
+    });
+
+    assert.equal(await p1, 1);
+    await assert.rejects(() => p2, /boom/);
+    assert.equal(await p3, 3);
+    assert.deepEqual(order, ['first', 'second-fail', 'third']);
   });
 });

@@ -78,3 +78,39 @@ export function computeResizedItemRect(params: {
     changedHeight: sy !== 0,
   };
 }
+
+export function getRotatedRectAabb(
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  rotation: number
+): { minX: number; minY: number; maxX: number; maxY: number } {
+  if (!rotation) {
+    return { minX: x, minY: y, maxX: x + w, maxY: y + h };
+  }
+  const cx = x + w / 2;
+  const cy = y + h / 2;
+  const rad = (rotation * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const corners = [
+    { lx: -w / 2, ly: -h / 2 },
+    { lx: w / 2, ly: -h / 2 },
+    { lx: -w / 2, ly: h / 2 },
+    { lx: w / 2, ly: h / 2 },
+  ];
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const c of corners) {
+    const rx = cx + c.lx * cos - c.ly * sin;
+    const ry = cy + c.lx * sin + c.ly * cos;
+    minX = Math.min(minX, rx);
+    minY = Math.min(minY, ry);
+    maxX = Math.max(maxX, rx);
+    maxY = Math.max(maxY, ry);
+  }
+  return { minX, minY, maxX, maxY };
+}

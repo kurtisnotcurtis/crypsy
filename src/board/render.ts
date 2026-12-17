@@ -3,9 +3,12 @@
  * and shared privacy placeholder markup for blocked external images.
  */
 
-import { renderBoardStrokeSvg } from './ink';
+import { AUTO_INK_TOKEN, INK_SWATCHES, renderBoardStrokeSvg } from './ink';
+import { renderBlockedExternalImageHtml } from '../media';
 import { BOARD_TEXT_ALIGNS, type BoardItem } from '../types';
-import { escapeHtml, highlightText, isExternalHttpUrl } from '../utils';
+import { escapeHtml, highlightText, isExternalHttpUrl, normalizeSafeHttpUrl } from '../utils';
+
+export { renderBlockedExternalImageHtml };
 
 const SAFE_TEXT_ALIGNS: ReadonlySet<string> = new Set(BOARD_TEXT_ALIGNS);
 
@@ -14,21 +17,13 @@ function safeNum(val: unknown, fallback = 0): number {
   return Number.isFinite(n) ? n : fallback;
 }
 
-export function renderBlockedExternalImageHtml(
-  src: string,
-  options: { containerClass?: string; buttonLabel?: string; hideButton?: boolean } = {}
-): string {
-  let host = 'external host';
-  try {
-    host = new URL(src).hostname || host;
-  } catch {
-    // ignore invalid URL
-  }
-  const cls = options.containerClass ?? 'blocked-external-image';
-  const btn = options.hideButton
-    ? ''
-    : `<button type="button" class="btn-link blocked-external-load-btn" data-allow-external-url="${escapeHtml(src)}">${escapeHtml(options.buttonLabel ?? 'Load external image')}</button>`;
-  return `<div class="${cls}"><span>External image blocked (${escapeHtml(host)})</span>${btn}</div>`;
+export function renderInkSwatchButtonsHtml(): string {
+  return INK_SWATCHES.map(
+    (s) =>
+      `<button type="button" class="ink-swatch-btn" data-ink-color="${escapeHtml(s.color)}" title="${escapeHtml(s.label)}" aria-label="${escapeHtml(s.label)}"${
+        s.color === AUTO_INK_TOKEN ? '' : ` style="background:${escapeHtml(s.color)};"`
+      }></button>`
+  ).join('');
 }
 
 export function renderBoardTextContentHtml(content: string, query: string): string {
@@ -150,7 +145,7 @@ export function renderBoardItemHtml(
     `;
   }
 
-  const safeHref = isExternalHttpUrl(item.url) ? item.url : '#';
+  const safeHref = normalizeSafeHttpUrl(item.url) ?? '#';
   let domain = item.url;
   try {
     domain = new URL(item.url).hostname;

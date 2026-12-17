@@ -462,6 +462,16 @@ export function isValidEncryptedEnvelope(value: unknown): value is EncryptedEnve
   return true;
 }
 
+export function compareEnvelopes(a: EncryptedEnvelope, b: EncryptedEnvelope): number {
+  const revDiff = (a.revision ?? 0) - (b.revision ?? 0);
+  if (revDiff !== 0) return revDiff;
+  const rawTsA = a.updatedAt ? Date.parse(a.updatedAt) : 0;
+  const rawTsB = b.updatedAt ? Date.parse(b.updatedAt) : 0;
+  const tsA = Number.isFinite(rawTsA) ? rawTsA : 0;
+  const tsB = Number.isFinite(rawTsB) ? rawTsB : 0;
+  return tsA - tsB;
+}
+
 export function envelopeFingerprint(envelope: EncryptedEnvelope): string {
   const ct = envelope.ciphertext;
   const head = ct.slice(0, 32);
